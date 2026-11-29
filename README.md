@@ -119,7 +119,9 @@ The end-to-end smoke test covers the parser, KB round-trip, retrieval
 accuracy, persistence, HTML generation, AI fill, the route table against
 `openapi.json`, every HTTP route incl. its 400/404/405 replies, and the claims
 this README makes about itself — every `file:line` citation, the KB size, and
-the zero-runtime-dependency statement (steps 12-13):
+the zero-runtime-dependency statement (steps 12-13). `test/smoke.ts` is the
+table of contents; each step is one file under `test/steps/`, and the fixtures
+they share live in `test/helpers/`:
 
 ```bash
 npm test
@@ -335,7 +337,7 @@ both carried over from the pre-refactor regexes. Because a param can never cross
 
 This is the one table that quotes line numbers on purpose: every row is a claim
 about behavior, and the number says exactly where to check it. The last column
-is the `assert(...)` message in `test/smoke.ts` — grep that string rather than
+is the `assert(...)` message in `test/steps/` — grep that string rather than
 trusting a position, and read `—` as *nothing asserts this*.
 
 | Situation | Reply | Implemented at | Asserted by |
@@ -374,7 +376,7 @@ refactor, and the only audit trail today (see
 
 The route list exists in three human-facing places: this README's
 [HTTP API](#http-api) table, the startup banner above, and `openapi.json`.
-Smoke step 10 in `test/smoke.ts` takes `router.list()`, normalizes it with
+Smoke step 10 (`test/steps/10-route-table.ts`) takes `router.list()`, normalizes it with
 `toOpenApiPath()` (`src/http/router.ts`; `:claimId{…}` → `{claimId}`), and
 compares it to the spec **in both directions** — a route implemented but
 undocumented, or documented but not implemented, fails `npm test`.
@@ -395,8 +397,10 @@ undocumented, or documented but not implemented, fails `npm test`.
    format the failure.
 4. Document the path and its responses in `openapi.json`. Forget this step and
    `npm test` fails with the exact route name.
-5. Exercise it in smoke step 11 (`test/smoke.ts`), which runs the real
-   router against a temp vector DB and a temp output dir — no repo state is
+5. Exercise it in smoke step 11 (`test/steps/11a-http-replies.ts` for the
+   replies the router owns, `test/steps/11b-claim-routes.ts` for a resource's
+   lifecycle), which runs the real router against a temp vector DB and a temp
+   output dir via `startApi()` (`test/helpers/api.ts`) — no repo state is
    touched.
 
 ## AI knowledge-base fill (optional)
@@ -843,7 +847,9 @@ src/web/assets/index.html       index page (claim table + paste-to-ingest)
 src/web/assets/claim-view.css   styles for the exported claim view
 src/web/assets/claim-view.js    React app baked into every exported claim view
 src/server.ts         boot only: vendor bundles, load DB, seed KB, listen
-test/smoke.ts         end-to-end smoke test
+test/smoke.ts         the suite: the step list, and one `ok N - ...` line each
+test/steps/           one behavior per file (1-13, with 11a/11b)
+test/helpers/         fixtures the steps share (scratch DB, mock AI, real API)
 scripts/build-copy.js copies openapi.json + src/web/assets into dist/ (tsc emits only .js)
 samples/sample-837.txt  example 837P (005010X222) claim
 openapi.json            OpenAPI 3.0 spec (served at /openapi.json, copied to dist/ at build)
@@ -897,7 +903,9 @@ where the number *is* the claim being made.
 | File | What to look at |
 | --- | --- |
 | `openapi.json` | `components.responses.Error405` (documents the `Allow` header) and `Error413`, referenced by every operation |
-| `test/smoke.ts` | step 4 (reuses `loadLabeledClaim()`), step 10 (route table ⇄ spec, both directions), step 11 (every route over real HTTP against a temp DB + temp output dir), step 12 (every `file:line` citation in this README), step 13 (KB size and the zero-runtime-dependency claim) |
+| `test/smoke.ts` | the step list itself — read it for what the suite proves |
+| `test/steps/` | `04-ingest-label.ts` (reuses `loadLabeledClaim()`), `10-route-table.ts` (route table ⇄ spec, both directions), `11a`/`11b` (every route over real HTTP against a temp DB + temp output dir), `12-readme-anchors.ts` (every `file:line` citation in this README), `13-project-claims.ts` (KB size and the zero-runtime-dependency claim) |
+| `test/helpers/` | `fixture.ts` (scratch vector DB shared by the steps, `builtFile()`, `loadLabeled()`), `api.ts` (`startApi()`), `http.ts` (`listen()`, `withServer()`, `call()`), `ai-mocks.ts` (the misbehaving AI endpoints step 9 needs) |
 
 ## References
 
