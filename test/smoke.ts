@@ -1,6 +1,9 @@
 /**
  * End-to-end smoke test: parser, KB round-trip, RAG retrieval accuracy,
- * vector-DB persistence, RAG labeling, and the generated HTML.
+ * vector-DB persistence, RAG labeling, the generated HTML, the AI KB fill,
+ * the route table against openapi.json, every HTTP route and its error
+ * replies, and the claims README.md makes (source anchors, KB size, zero
+ * runtime dependencies).
  *
  * Run with: npm run build && node dist/test/smoke.js
  */
@@ -10,15 +13,19 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { builtinModules } from 'module';
 import { VectorStore } from '../src/vectorstore';
-import { parse837, ParsedSegment } from '../src/parse837';
+import { parse837 } from '../src/parse837';
 import { kbChunks, parseKbChunk } from '../src/knowledge837';
 import { retrieveSegmentSpec, labelClaim } from '../src/rag';
 import { buildClaimSummary } from '../src/summary';
 import { findKbGaps, ensureKbCoverage, extractKbChunk } from '../src/aidefinitions';
 import { buildHtml } from '../src/generate';
 import { ensureVendor } from '../src/vendor';
-import { SAMPLES_DIR, VENDOR_DIR, OPENAPI_FILE } from '../src/paths';
+import { SAMPLES_DIR, VENDOR_DIR, OPENAPI_FILE, ROOT } from '../src/paths';
+import { createRouter, toOpenApiPath } from '../src/routes';
+import { loadLabeledClaim } from '../src/services/claims';
+import { seedKnowledgeBase } from '../src/store';
 
 interface PayloadElement {
   key: string;
@@ -91,22 +98,10 @@ async function main(): Promise<void> {
   const segs = reloaded.byClaim('TEST', 'seg');
   assert.strictEqual(segs.length, 33, 'claim segments should survive a round-trip');
 
-  const segments: ParsedSegment[] = segs.map((r) => {
-    const values = r.text.split('*').map((v) => v.trim()).slice(1); // drop the segment ID token
-    return {
-      index: r.segIndex,
-      id: r.segId,
-      raw: r.text,
-      rawElementCount: values.length,
-      elements: values.map((value, i) => ({
-        index: i,
-        key: r.segIndex + '-' + i,
-        value,
-        display: value,
-      })),
-    };
-  });
-  const stats = labelClaim(reloaded, { segments, segmentCount: segments.length, raw: '' });
+  // the same loader the GET /api/claims/:claimId/summary and /export routes run
+  const labeled = loadLabeledClaim(reloaded, 'TEST');
+  assert.ok(labeled, 'claim should load and label from the vector DB');
+  const { segments, stats } = labeled;
   assert.ok(stats.labeledElements > 100, 'expected most elements labeled, got ' + stats.labeledElements);
   const bht = segments.find((s) => s.id === 'BHT');
   assert.ok(bht && bht.elements[1].name === 'BHT02 Claim Type Code', 'BHT02 should be labeled via RAG');
@@ -348,6 +343,221 @@ async function main(): Promise<void> {
   fs.rmSync(gapStore2File, { force: true });
   fs.rmSync(gapStore3File, { force: true });
   console.log('ok 9 - AI KB fill (gap detect, mock AI, validate, upsert, idempotent, fail-soft, disableThinking, content cap)');
+
+  // 10. Route table <-> OpenAPI spec: they must describe the same API
+  const routes = createRouter().list();
+  const fromRouter = new Set(routes.map((r) => r.method + ' ' + toOpenApiPath(r.path)));
+  const specPaths = spec.paths as Record<string, Record<string, unknown>>;
+  const fromSpec = new Set(
+    Object.keys(specPaths).flatMap((p) =>
+      Object.keys(specPaths[p])
+        .filter((k) => ['get', 'post', 'put', 'delete', 'patch'].includes(k))
+        .map((k) => k.toUpperCase() + ' ' + p)
+    )
+  );
+  const undocumented = [...fromRouter].filter((x) => !fromSpec.has(x));
+  const nonexistent = [...fromSpec].filter((x) => !fromRouter.has(x));
+  assert.ok(!undocumented.length, 'routes missing from openapi.json: ' + undocumented.join(', '));
+  assert.ok(!nonexistent.length, 'openapi.json documents routes that do not exist: ' + nonexistent.join(', '));
+  assert.ok(
+    routes.every((r) => r.summary.trim().length > 0),
+    'every route needs a summary'
+  );
+  console.log('ok 10 - route table matches openapi.json (' + fromRouter.size + ' routes, both directions)');
+
+  // 11. HTTP layer end to end: run the real router against a scratch vector
+  //     DB + output dir and exercise every route, error replies included.
+  const httpTmp = fs.mkdtempSync(path.join(os.tmpdir(), '837-http-'));
+  const httpOut = path.join(httpTmp, 'output');
+  const httpStore = new VectorStore(path.join(httpTmp, 'vectorstore.json'));
+  await httpStore.load();
+  seedKnowledgeBase(httpStore);
+  const api = http.createServer(createRouter({ db: httpStore, outputDir: httpOut }).asHandler());
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', () => resolve()));
+  const base = 'http://127.0.0.1:' + (api.address() as { port: number }).port;
+
+  interface Reply {
+    status: number;
+    body: Record<string, unknown>;
+    text: string;
+    allow: string;
+  }
+  const call = async (
+    p: string,
+    init?: { method?: string; headers?: Record<string, string>; body?: string }
+  ): Promise<Reply> => {
+    const r = await fetch(base + p, init);
+    const text = await r.text();
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      /* HTML replies are checked as text instead */
+    }
+    return { status: r.status, body, text, allow: r.headers.get('allow') ?? '' };
+  };
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  const json = { 'Content-Type': 'application/json' };
+  const text = { 'Content-Type': 'text/plain' };
+
+  // app routes
+  assert.strictEqual((await call('/healthz')).body.ok, true, 'healthz reports ok');
+  assert.ok((await call('/')).text.includes('EDI 837 RAG Server'), 'index page renders');
+  assert.strictEqual((await call('/openapi.json')).body.openapi, '3.0.3', 'spec is served');
+
+  // replies the router owns
+  assert.strictEqual((await call('/nope')).status, 404, 'unknown path -> 404');
+  const wrongMethod = await call('/healthz', { method: 'PUT' });
+  assert.strictEqual(wrongMethod.status, 405, 'known path, wrong method -> 405');
+  assert.strictEqual(wrongMethod.allow, 'GET', '405 carries an Allow header');
+  assert.strictEqual((await call('/healthz', { method: 'HEAD' })).status, 200, 'HEAD is served by the GET route');
+  assert.strictEqual((await call('/api/search')).status, 400, 'search needs ?q=');
+  assert.strictEqual((await call('/files/notes.txt')).status, 400, 'only .html is served');
+  assert.strictEqual((await call('/files/claim-837-nope.html')).status, 404, 'unknown export -> 404');
+  console.log('ok 11a - HTTP replies (app routes, 400/404/405)');
+
+  // ingest: malformed bodies, then the real sample claim
+  assert.strictEqual((await call('/api/claims', { method: 'POST', headers: json, body: '{' })).status, 400, 'invalid JSON -> 400');
+  assert.strictEqual((await call('/api/claims', { method: 'POST', headers: json, body: '{}' })).status, 400, 'JSON without a claim -> 400');
+  const badParse = await call('/api/claims', { method: 'POST', headers: text, body: 'not an interchange' });
+  assert.strictEqual(badParse.status, 400, 'unparseable claim -> 400');
+  assert.ok(String(badParse.body.error).startsWith('Parse failed: '), 'parse failure is reported');
+
+  const ingested = await call('/api/claims', { method: 'POST', headers: text, body: raw });
+  assert.strictEqual(ingested.status, 201, 'ingest -> 201');
+  const claimId = String(ingested.body.claimId);
+  assert.strictEqual(ingested.body.url, '/api/claims/' + claimId, '201 advertises its location');
+  assert.ok((await call('/')).text.includes(claimId), 'index lists the ingested claim');
+  assert.strictEqual(list((await call('/api/claims')).body.claims).length, 1, 'list returns the claim');
+  assert.strictEqual((await call('/api/claims/' + claimId)).body.claimId, claimId, 'metadata');
+  assert.ok(String((await call('/api/claims/' + claimId + '/raw')).body.raw).startsWith('ISA*'), 'raw is reconstructed');
+  assert.ok(String((await call('/api/claims/' + claimId + '/summary')).body.text).includes('JOHN DOE'), 'summary names the patient');
+  assert.ok(
+    !String((await call('/api/claims/' + claimId + '/summary?deidentify=1')).body.text).includes('JOHN DOE'),
+    'deidentify=1 redacts PHI'
+  );
+  assert.strictEqual((await call('/api/claims/no-such-claim')).status, 404, 'unknown claim -> 404');
+  assert.strictEqual((await call('/api/claims/no-such-claim/raw')).status, 404, 'unknown claim raw -> 404');
+  assert.strictEqual((await call('/api/claims/' + claimId + '/summary', { method: 'DELETE' })).status, 405, 'summary is GET only');
+
+  // export (both verbs), serve, then lazy regeneration
+  const exported = await call('/api/claims/' + claimId + '/export', { method: 'POST' });
+  assert.strictEqual(exported.status, 200, 'export -> 200');
+  assert.strictEqual(exported.body.url, '/files/claim-' + claimId + '.html', 'export advertises its URL');
+  assert.strictEqual((await call('/api/claims/' + claimId + '/export')).status, 200, 'export accepts GET too');
+  const page = await call('/files/claim-' + claimId + '.html');
+  assert.strictEqual(page.status, 200, 'exported page is served');
+  assert.ok(page.text.includes('createRoot'), 'exported page is self-contained');
+  fs.rmSync(path.join(httpOut, 'claim-' + claimId + '.html'));
+  assert.strictEqual((await call('/files/claim-' + claimId + '.html')).status, 200, 'a deleted export is regenerated');
+  assert.ok(fs.existsSync(path.join(httpOut, 'claim-' + claimId + '.html')), 'lazy generation rewrote the file');
+
+  // search over the vector DB
+  const searched = await call('/api/search?q=patient%20name&scope=kb&k=3');
+  assert.strictEqual(searched.status, 200, 'search -> 200');
+  assert.ok(list(searched.body.hits).length > 0, 'KB search returns hits');
+  assert.strictEqual(searched.body.scope, 'kb', 'the effective scope is echoed');
+  assert.strictEqual((await call('/api/search?q=claim&scope=bogus')).body.scope, 'kb', 'unknown scope falls back to kb');
+  assert.ok(list((await call('/api/search?q=claim&scope=all&k=999')).body.hits).length <= 25, '?k= is capped at 25');
+
+  api.close();
+  fs.rmSync(httpTmp, { recursive: true, force: true });
+  console.log('ok 11b - claim routes (ingest, list, metadata, raw, summary, export, lazy files, search)');
+
+  // 12. README source anchors: every `file:line` the README cites must still
+  //     point at the code it claims. Docs that rot silently are worse than no
+  //     docs — when code moves, update the README row and this list together.
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  // markdown wraps prose, so claim matching ignores line breaks and indentation
+  const readmeFlat = readme.replace(/\s+/g, ' ');
+  const anchors: Array<[string, number, string]> = [
+    ['src/http/router.ts', 142, "'HEAD'"],
+    ['src/http/router.ts', 154, 'allow'],
+    ['src/http/router.ts', 165, 'Not found: '],
+    ['src/http/router.ts', 167, 'HttpError'],
+    ['src/http/respond.ts', 58, '20 * 1024 * 1024'],
+    ['src/http/respond.ts', 65, 'Body too large'],
+    ['src/routes/search.ts', 13, 'Missing ?q='],
+    ['src/routes/files.ts', 17, 'path.basename'],
+    ['src/routes/files.ts', 18, 'Only .html files'],
+    ['src/services/search.ts', 31, 'normalizeScope'],
+    ['src/services/search.ts', 36, 'parseLimit'],
+  ];
+  for (const [file, line, token] of anchors) {
+    const cited = '`' + file + ':' + line + '`';
+    assert.ok(readme.includes(cited), 'README no longer cites ' + file + ':' + line);
+    const src = fs.readFileSync(path.join(ROOT, file), 'utf8').split('\n');
+    assert.ok((src[line - 1] || '').includes(token),
+      file + ':' + line + ' no longer contains "' + token + '" — fix the README row and this anchor together');
+  }
+  const expected = new Set(anchors.map(([f, l]) => f + ':' + l));
+  for (const m of readme.matchAll(/`([A-Za-z0-9_./-]+\.(?:ts|json)):(\d+)`/g))
+    assert.ok(expected.has(m[1] + ':' + m[2]),
+      'README cites ' + m[1] + ':' + m[2] + ' but smoke step 12 has no expectation for it');
+  console.log('ok 12 - README source anchors (' + anchors.length + ' file:line citations verified)');
+
+  // 13. Claims the README makes about the project itself, not just its routes:
+  //     "zero runtime npm dependencies", the Node requirement, and the size of
+  //     the built-in knowledge base. A README that quietly outlives the code is
+  //     the failure mode this step exists to catch.
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const runtimeDeps = Object.keys(pkg.dependencies || {});
+  assert.strictEqual(runtimeDeps.length, 0,
+    'README claims zero runtime npm dependencies; package.json declares: ' + runtimeDeps.join(', '));
+  for (const dep of Object.keys(pkg.devDependencies || {}))
+    assert.ok(['typescript', '@types/node'].includes(dep),
+      'unexpected devDependency "' + dep + '" — README says the compiler is the only one');
+  const engines = String((pkg.engines || {}).node || '');
+  const nodeVersion = /(\d+)/.exec(engines);
+  assert.ok(nodeVersion, 'package.json should declare engines.node (README states the requirement)');
+  assert.ok(readmeFlat.includes('(>= ' + nodeVersion[1] + ')'),
+    'README Node requirement does not match engines.node "' + engines + '"');
+
+  // every non-relative import anywhere in the project must be a Node builtin
+  const sources: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(p);
+      else if (entry.name.endsWith('.ts')) sources.push(p);
+    }
+  };
+  walk(path.join(ROOT, 'src'));
+  sources.push(path.join(ROOT, 'server.ts'), path.join(ROOT, 'cli.ts'), __filename);
+  const imported = new Set<string>();
+  for (const file of sources) {
+    const text = fs.readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/^\s*import\s[^'"]*?from\s*['"]([^'"]+)['"]/gm)) imported.add(m[1]);
+    for (const m of text.matchAll(/^\s*import\s*['"]([^'"]+)['"]/gm)) imported.add(m[1]);
+    for (const m of text.matchAll(/^\s*from\s*['"]([^'"]+)['"]/gm)) imported.add(m[1]);
+    for (const m of text.matchAll(/\brequire\(\s*['"]([^'"]+)['"]/g)) imported.add(m[1]);
+  }
+  for (const spec of imported) {
+    if (spec.startsWith('.')) continue;
+    assert.ok(builtinModules.includes(spec.replace(/^node:/, '')),
+      'README claims zero runtime npm dependencies, but a source file imports "' + spec + '"');
+  }
+
+  const segCount = kbChunks().length;
+  let elemCount = 0;
+  for (const chunk of kbChunks()) {
+    const parsed = parseKbChunk(chunk.text);
+    assert.ok(parsed, 'KB chunk ' + chunk.segId + ' does not round-trip through parseKbChunk()');
+    elemCount += Object.keys(parsed.elements).length;
+  }
+  assert.ok(segCount > 0 && elemCount > 0, 'knowledge base is empty');
+  for (const claim of [
+    segCount + ' segment specs',            // How it works, Production readiness
+    segCount + ' common 837 segments',      // EDI 837 format notes
+    '(' + segCount + ' segments)',           // Project layout file tree
+    elemCount + ' element definitions',     // How it works
+    'Zero runtime npm dependencies',        // intro
+  ])
+    assert.ok(readmeFlat.includes(claim),
+      'README no longer states "' + claim + '" (KB has ' + segCount + ' segments / ' + elemCount +
+      ' elements) — update the README, or this step if the KB changed on purpose');
+  console.log('ok 13 - project claims (0 runtime deps, ' + imported.size + ' imports all Node builtins,' +
+    ' KB ' + segCount + ' segments / ' + elemCount + ' elements)');
 
   console.log('\nAll smoke tests passed.');
 }

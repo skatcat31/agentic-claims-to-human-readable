@@ -13,6 +13,16 @@ compiler (dev dependency) are required.
 > authentication, authorization, or encryption. Read
 > [HIPAA considerations](#hipaa-considerations) before processing real claims.
 
+## Contents
+
+**Use it** — [Quick start](#quick-start) · [Try it](#try-it) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
+
+**Understand it** — [How it works](#how-it-works) · [Scope and limitations](#scope-and-limitations) · [HTTP API](#http-api) · [Routes and handlers](#routes-and-handlers) · [AI knowledge-base fill](#ai-knowledge-base-fill-optional) · [The exported page](#the-exported-page) · [EDI 837 format notes](#edi-837-format-notes)
+
+**Run it for real** — [HIPAA considerations](#hipaa-considerations) · [Production readiness](#production-readiness)
+
+**Code map** — [Project layout](#project-layout) · [References](#references) · [License](#license)
+
 ## How it works
 
 ```
@@ -34,9 +44,9 @@ compiler (dev dependency) are required.
    and stored in a file-backed vector database (`src/vectorstore.ts`,
    `data/vectorstore.json`).
 2. **Knowledge base** — at startup a built-in 837 (X12, professional)
-   knowledge base (`src/knowledge837.ts`, 39 segment specs / ~200 element
+   knowledge base (`src/knowledge837.ts`, 39 segment specs / 185 element
    definitions) is embedded and seeded into the same vector DB as `kb`
-   records.
+   records. Both counts are asserted against the KB itself by smoke step 13.
 3. **RAG export** — on export the claim's segments are retrieved from the
    vector DB by claim id, and for every distinct segment id the matching
    definition spec is retrieved via a similarity search
@@ -46,6 +56,343 @@ compiler (dev dependency) are required.
    bundles (downloaded to `vendor/` on first run, `src/vendor.ts`), the
    labeled claim payload, and a small React app into a single HTML file
    under `output/`.
+5. **Optional AI fill** — at ingest, segments the built-in KB does not define
+   can be filled in from a configurable AI endpoint (off by default, never
+   blocks ingestion): [AI knowledge-base fill](#ai-knowledge-base-fill-optional).
+
+## Scope and limitations
+
+Worth knowing before you point a real interchange at it:
+
+| | |
+| --- | --- |
+| **Claim types** | 837P (professional), against the built-in `005010X222` knowledge base. 837I / 837D are [planned as data, not code](#separating-knowledge-database-and-storage-from-code) — not implemented. |
+| **Validation** | none. The parser is structural — it splits segments and pads them to known element counts ([EDI 837 format notes](#edi-837-format-notes)). It does not assemble HL loops, enforce required elements, or check code lists, and it generates no 999 / 277 acknowledgements. |
+| **Deduplication** | none — every ingest mints a fresh claim id, so posting the same file twice gives you two claims. Idempotency by `ISA05`/`ST02` is a [production item](#other-production-readiness-work). |
+| **Retrieval** | deterministic hashing-trick sparse vectors + cosine similarity, one full scan of the record list per query. Enough to demonstrate RAG; not production recall, and O(n) in stored records. |
+| **Topology** | one process, one JSON file (`data/vectorstore.json`), no coordination between concurrent processes. |
+| **Security** | no authentication, authorization, or encryption — see [HIPAA considerations](#hipaa-considerations). |
+
+## Quick start
+
+| Script | What it does |
+| --- | --- |
+| `npm run build` | `tsc` → `dist/`, then copies `openapi.json` next to it |
+| `npm start` | build, then boot the server on `:8370` (it prints the route table) |
+| `npm run serve` | boot **without** rebuilding |
+| `npm test` | build, then run the smoke test |
+| `npm run cli -- <cmd>` | the CLI — identical to `node dist/cli.js <cmd>` |
+
+```bash
+npm install
+npm start            # terminal 1: build + serve on http://localhost:8370
+```
+
+The CLI is an HTTP client: the server must be running, and `dist/` must exist.
+Point it at another instance with `BASE_URL`.
+
+```bash
+npm run cli -- ingest samples/sample-837.txt
+# Ingested 837-mx1510j1-66d8 (33 segments)
+# Export:  node dist/cli.js export 837-mx1510j1-66d8
+
+npm run cli -- list
+# 837-mx1510j1-66d8 - 33 segments, 142 fields, 2026-11-29T01:05:38.798Z
+#    view: http://127.0.0.1:8370/files/claim-837-mx1510j1-66d8.html
+
+npm run cli -- export 837-mx1510j1-66d8
+# Exported claim-837-mx1510j1-66d8.html -> <repo>/output/claim-837-mx1510j1-66d8.html
+# View:    http://127.0.0.1:8370/files/claim-837-mx1510j1-66d8.html
+
+npm run cli -- summary 837-mx1510j1-66d8 deidentified
+```
+
+`ingest -` reads the interchange from stdin, `raw <claimId>` prints it back as
+reconstructed from the vector DB, and `summary <claimId>` without
+`deidentified` includes PHI (the bundled sample is synthetic). Failures print
+`Error: <reason>` and exit 1.
+
+Then open `output/claim-<id>.html` — self-contained, works offline.
+
+The end-to-end smoke test covers the parser, KB round-trip, retrieval
+accuracy, persistence, HTML generation, AI fill, the route table against
+`openapi.json`, every HTTP route incl. its 400/404/405 replies, and the claims
+this README makes about itself — every `file:line` citation, the KB size, and
+the zero-runtime-dependency statement (steps 12-13):
+
+```bash
+npm test
+```
+
+It is side-effect free: every step runs against a temp store under
+`os.tmpdir()` and never touches `data/` or `output/`.
+
+## Try it
+
+Same operations over HTTP — `npm start` in one terminal, then:
+
+```bash
+curl -sX POST localhost:8370/api/claims \
+     --data-binary @samples/sample-837.txt
+```
+
+```json
+{
+  "claimId": "837-mx1510j1-66d8",
+  "meta": { "segmentCount": 33, "elementCount": 142, "bytes": 893,
+            "fileName": "claim-837-mx1510j1-66d8.html", "createdAt": "…" },
+  "kb":   { "disabled": true, "filled": [], "failed": [] },
+  "url":  "/api/claims/837-mx1510j1-66d8"
+}
+```
+
+`kb.disabled: true` only means no AI endpoint is configured — the claim was
+ingested regardless ([AI knowledge-base fill](#ai-knowledge-base-fill-optional)).
+
+**How the body is read:** only `Content-Type: application/json` is parsed as
+JSON, and then the claim text is taken from `claim`, `raw`, or `text`.
+Anything else — including no content-type at all — is taken as the raw
+interchange, so `--data-binary @claim.txt` needs no headers. Bodies above
+20 MB are refused with `413`.
+
+```bash
+curl -sX POST localhost:8370/api/claims -H 'content-type: application/json' \
+     -d '{"claim": "ISA*00*          *00*          … ~GS*HC…~"}'
+```
+
+The rest are GETs; the id comes from the ingest reply:
+
+```bash
+curl -s localhost:8370/api/claims                    # { "claims": [ { claimId, segmentCount, elementCount, createdAt, fileName } ] }
+curl -s localhost:8370/api/claims/837-mx1510j1-66d8  # { claimId, createdAt, segmentCount, elementCount, bytes, fileName }
+curl -s localhost:8370/api/claims/837-mx1510j1-66d8/raw   # { claimId, raw, segmentCount }
+```
+
+The summary is where the retrieval pays off, and the de-identified variant is
+the one you can paste into a ticket:
+
+```bash
+curl -s localhost:8370/api/claims/837-mx1510j1-66d8/summary
+# "…prepared 2025-11-19, submitted by SMITH, JANE MD (NPI 1234567893) to ACME
+#  HEALTH PLAN… Claim 1234567890: JOHN DOE (male, 56 years old) was billed
+#  $450.00 for 1 unit of CPT 99213 (office visit, established patient)…"
+
+curl -s 'localhost:8370/api/claims/837-mx1510j1-66d8/summary?deidentify=1'
+# "…with the preparation date redacted… Claim [claim number redacted]: a patient
+#  was billed $450.00 for 1 unit of CPT 99213…"
+#   + "redactions":  ["claim numbers","dates","names","party IDs",
+#                     "age/sex detail","remarks"]
+#   + "usedElements": ["CLM01","CLM04","SV102","SBR03", …]   # what it read
+```
+
+Export — or skip this and just fetch the file, it is generated lazily:
+
+```bash
+curl -sX POST localhost:8370/api/claims/837-mx1510j1-66d8/export
+# { "claimId": "…", "fileName": "claim-….html", "filePath": "<repo>/output/claim-….html",
+#   "url": "/files/claim-….html",
+#   "rag": { "labeledElements": 142, "totalElements": 142, "kbHits": 18 } }
+```
+
+`labeledElements / totalElements` is the RAG coverage for that claim — 142/142
+here means every element got a name and description from the KB, from 18
+retrieved segment specs.
+
+And the retrieval itself:
+
+```bash
+curl -s 'localhost:8370/api/search?q=patient%20name&scope=kb&k=2'
+# { "query": "patient name", "scope": "kb",
+#   "hits": [ { "score": 0.3087, "claimId": "kb", "segId": "RDM", "text": "SEG RDM …" }, … ] }
+```
+
+`scope` is `kb` (definitions only, the default), `seg` (raw text of ingested
+segments — **PHI**) or `all`; `k` defaults to 5 and is capped at 25.
+
+## Configuration
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `PORT` | `8370` | listen port |
+| `HOST` | `0.0.0.0` | bind address — set `HOST=127.0.0.1` unless something fronts the app ([HIPAA considerations](#hipaa-considerations), item 9) |
+| `BASE_URL` | `http://127.0.0.1:8370` | where the CLI sends its requests |
+| `AI_ENDPOINT` | *(unset)* | enables the AI knowledge-base fill |
+| `AI_API_KEY` / `AI_MODEL` / `AI_TIMEOUT_MS` / `AI_ENABLE_THINKING` | see that section | AI fill tuning — [AI knowledge-base fill](#ai-knowledge-base-fill-optional) |
+
+Those are the only knobs. `data/`, `output/`, `vendor/` and the `openapi.json`
+path are fixed by `src/paths.ts`; making them env-overridable is "Step 0" in
+[Production readiness](#production-readiness).
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+| --- | --- |
+| CLI prints `Error: fetch failed` | the server isn't running — `npm start` first, or point `BASE_URL` at the right host |
+| `Cannot find module '…/dist/cli.js'` | nothing has been built — `npm run build`, or use `npm run cli -- …` |
+| First run is slow, then the export works | the React UMD bundles are fetched **once** from unpkg (jsDelivr fallback) into `vendor/`. Air-gapped: pre-place both files, URLs in [References](#references) |
+| `400 {"error":"Parse failed: …"}` | the body held no `~`-separated segments — check you posted the interchange itself, not a wrapper |
+| `400 {"error":"Invalid JSON body"}` | `content-type: application/json` was sent with a body that is not JSON (drop the header to post raw text) |
+| `400 {"error":"JSON body must include a \"claim\" string"}` | JSON body without a non-empty `claim` / `raw` / `text` field |
+| `413 {"error":"Body too large"}` | ingest body above 20 MB — split the interchange |
+| `404 {"error":"Claim not found: …"}` | that id is not in `data/vectorstore.json`: the store was cleared, or you are talking to a different checkout |
+| Export looks stale or was deleted | nothing to do — `GET /files/<name>` regenerates it; delete `output/claim-<id>.html` to force a rebuild |
+| `GET /api/search` returns no hits | `scope=kb` only matches KB text — try another `q=`, or `scope=all` (**PHI**) |
+| Want a clean slate | `rm -rf data output` — both are git-ignored; claim ids and exports are the only things lost |
+
+`npm test` touches neither directory: every step runs against a temp store in
+`os.tmpdir()`.
+
+## HTTP API
+
+| Method | Path                              | Description                                    |
+| ------ | --------------------------------- | ---------------------------------------------- |
+| GET    | `/`                               | Index page: claim list + paste-to-ingest form  |
+| POST   | `/api/claims`                     | Ingest a claim (raw text or JSON `{claim}`)    |
+| GET    | `/api/claims`                     | List ingested claims                           |
+| GET    | `/api/claims/:id`                 | Claim metadata                                 |
+| GET    | `/api/claims/:id/raw`             | Reconstructed raw 837 text (from the vector DB)|
+| GET    | `/api/claims/:id/summary`         | Plain-English claim summary (`?deidentify=1` redacts PHI)|
+| POST   | `/api/claims/:id/export`          | Generate the static HTML (JSON reply)          |
+| GET    | `/files/:name`                    | Serve an exported HTML (lazy-generated)        |
+| GET    | `/api/search?q=&scope=&k=`        | Similarity search over the vector DB (RAG demo)|
+| GET    | `/openapi.json`                   | OpenAPI 3.0 document (spec of this API)        |
+
+That is the same list the server prints at startup. How it is built, dispatched,
+and kept in sync with the spec is in [Routes and handlers](#routes-and-handlers).
+
+## Routes and handlers
+
+The HTTP surface is a **declarative route table**, not an if-chain: every
+endpoint is one `r.get()` / `r.post()` line with a summary beside it, grouped
+by resource under `src/routes/`. `npm start` prints that same table, and
+`npm test` asserts it against `openapi.json`, so this README's table, the
+startup banner, the spec and the code cannot drift apart unnoticed.
+
+```
+ request
+   │   http.createServer(router.asHandler())      src/server.ts
+   ▼
+ Router.handle  match → 404/405/500 → access log  src/http/router.ts
+   ▼
+ route table    one line per endpoint              src/routes/index.ts
+   ▼             (app.ts · claims.ts · files.ts · search.ts)
+ handlers        ~5 lines: read → call → reply      src/routes/claims.ts
+   ▼
+ services       claim + search operations           src/services/claims.ts
+   ▼             (no `http` import anywhere)        src/services/search.ts
+ VectorStore    the only stateful component         src/vectorstore.ts
+```
+
+| Layer | File | What lives there |
+| --- | --- | --- |
+| boot | `src/server.ts` | `boot()`: vendor bundles, load DB, seed KB, `listen`; `logStartup()` prints the banner |
+| router | `src/http/router.ts` | `Router`: `get` / `post` / `add`, `list()`, `handle()`, `asHandler()` |
+| pattern compiler | `src/http/router.ts` | `compile()` — `:name` → `[^/]+`, `:name{regex}` → a pinned shape |
+| replies | `src/http/respond.ts` | `sendJson` / `sendHtml` / `readBody`, `HttpError`, `notFoundClaim` |
+| route table | `src/routes/index.ts` | `registerRoutes()` — one `register*Routes()` call per resource |
+| claim routes | `src/routes/claims.ts` | the six `/api/claims*` endpoints (`ID` path const, `readClaimText()`, `exportResponse()`) |
+| export route | `src/routes/files.ts` | `/files/:name` — `path.basename()` + `.html` guards, lazy generation |
+| search route | `src/routes/search.ts` | `?q=` / `?scope=` / `?k=` parsing |
+| app routes | `src/routes/app.ts` | `/`, `/healthz`, `/openapi.json` |
+| services | `src/services/claims.ts` | `ingestClaim`, `listClaims`, `getMeta`, `getRawClaim`, `loadLabeledClaim`, `exportClaim` |
+| search service | `src/services/search.ts` | `searchClaims`, `normalizeScope`, `parseLimit` |
+| state | `src/store.ts` | `store` singleton, `newClaimId()`, `seedKnowledgeBase()` |
+| markup | `src/web/indexPage.ts` | `indexHtml()` (kept out of the route files) |
+
+A whole handler, start to finish (`src/routes/claims.ts`, `registerClaimRoutes()`):
+
+```ts
+r.get(ID, 'Claim metadata', (c) => {
+  const claimId = param(c, 'claimId');            // router.ts · param()
+  const meta = getMeta(d.db, claimId);            // services/claims.ts · getMeta()
+  if (!meta) throw notFoundClaim(claimId);        // respond.ts · notFoundClaim()
+  sendJson(c.res, 200, meta);                     // respond.ts · sendJson()
+});
+```
+
+**Handlers never write a 4xx by hand.** Throwing `HttpError`
+(`src/http/respond.ts`) — or the `notFoundClaim()` helper — makes the
+router emit `{"error": …}` with the right status (`handle()` in
+`src/http/router.ts`, line-numbered in the table below), so the old
+`writeHead` + `JSON.stringify` + `return` blocks exist in exactly one place.
+
+### Route patterns
+
+`:claimId` matches one path segment (`[^/]+`); append a constraint to pin a
+shape — the claim id is `:claimId{[A-Za-z0-9-]+}` (`src/routes/claims.ts`, the
+`ID` const) and an export name is `:name{[\w.-]+}` (`src/routes/files.ts`),
+both carried over from the pre-refactor regexes. Because a param can never cross a
+`/`, registration order is irrelevant: `/api/claims/:claimId` cannot shadow
+`/api/claims/837-abc/export`. Path params are URI-decoded for you
+(`decodeSegment()` in `src/http/router.ts`).
+
+### Response codes the router owns
+
+This is the one table that quotes line numbers on purpose: every row is a claim
+about behavior, and the number says exactly where to check it. The last column
+is the `assert(...)` message in `test/smoke.ts` — grep that string rather than
+trusting a position, and read `—` as *nothing asserts this*.
+
+| Situation | Reply | Implemented at | Asserted by |
+| --- | --- | --- | --- |
+| path not registered | `404 {"error":"Not found: GET /nope"}` | `src/http/router.ts:165` | `'unknown path -> 404'` |
+| path registered, wrong method | `405` + `Allow: GET, POST` | `src/http/router.ts:154` | `'known path, wrong method -> 405'`, `'405 carries an Allow header'` |
+| `HEAD` on a GET route | headers only, no body | `src/http/router.ts:142` | `'HEAD is served by the GET route'` |
+| ingest body over 20 MB | `413 {"error":"Body too large"}` | `src/http/respond.ts:65` | — |
+| handler throws `HttpError` | that status, `{"error": msg}` | `src/http/router.ts:167` | `'unparseable claim -> 400'` |
+| unexpected throw | `500 {"error": msg}` | `src/http/router.ts:167` | — |
+| `?q=` missing | `400 {"error":"Missing ?q="}` | `src/routes/search.ts:13` | `'search needs ?q='` |
+| `?scope=bogus` | treated as — and echoed as — `kb` | `src/services/search.ts:31` | `'unknown scope falls back to kb'` |
+| `?k=abc` | falls back to `5` (cap: 25) | `src/services/search.ts:36` | `'?k= is capped at 25'` |
+| `/files/x.txt` | `400 {"error":"Only .html files can be served"}` | `src/routes/files.ts:18` | `'only .html is served'` |
+
+`405` and `413` are documented in `openapi.json` as
+`components.responses.Error405` / `Error413` and referenced by every operation,
+so generated clients see them too.
+
+### Startup banner
+
+`npm start` prints exactly what `Router.list()` returns (`src/http/router.ts`),
+via `logStartup()` in `src/server.ts`: a `method` / `path` / `summary` table of
+the same 12 endpoints as the [HTTP API](#http-api) table — with the compiled
+patterns (`/api/claims/:claimId{[A-Za-z0-9-]+}`) in place of the shorthand —
+then the vector-DB path, the export directory, and the AI-fill status. The
+running server always shows what it serves, which is what makes
+[Keeping the docs in sync](#keeping-the-docs-in-sync) worth checking.
+
+Every request also logs one line (`METHOD url -> status ms`, emitted by
+`handle()` in `src/http/router.ts`) — the same single line as before the
+refactor, and the only audit trail today (see
+[HIPAA considerations](#hipaa-considerations), item 6).
+
+### Keeping the docs in sync
+
+The route list exists in three human-facing places: this README's
+[HTTP API](#http-api) table, the startup banner above, and `openapi.json`.
+Smoke step 10 in `test/smoke.ts` takes `router.list()`, normalizes it with
+`toOpenApiPath()` (`src/http/router.ts`; `:claimId{…}` → `{claimId}`), and
+compares it to the spec **in both directions** — a route implemented but
+undocumented, or documented but not implemented, fails `npm test`.
+
+### Adding a route
+
+1. Write the operation as a plain function in a service (`ingestClaim()` in
+   `src/services/claims.ts`, `searchClaims()` in `src/services/search.ts`).
+   Services take the `VectorStore` as a parameter and must not import `http` —
+   that is what keeps them unit-testable and what `createRouter({ db, outputDir })`
+   in `src/routes/index.ts` relies on.
+2. Register **one line** in the matching resource file, e.g.
+   `r.get(ID + '/audit', 'Audit trail for the claim', handler)`
+   (`src/routes/claims.ts`). Add the summary — it feeds the banner and the
+   drift check.
+3. Reply with `sendJson` / `sendHtml` (`src/http/respond.ts`), or
+   `throw new HttpError(409, '…')` and let `handle()` in `src/http/router.ts`
+   format the failure.
+4. Document the path and its responses in `openapi.json`. Forget this step and
+   `npm test` fails with the exact route name.
+5. Exercise it in smoke step 11 (`test/smoke.ts`), which runs the real
+   router against a temp vector DB and a temp output dir — no repo state is
+   touched.
 
 ## AI knowledge-base fill (optional)
 
@@ -103,44 +450,6 @@ in the ingest response (`kb.filled` / `kb.failed`) and printed by the CLI.
 positions, the interchange standard version (ST03) and existing KB
 definitions — never claim data values. No PHI is sent to the AI endpoint.
 
-## Quick start
-
-```bash
-npm install
-npm start                # build (tsc) + boot the server on :8370
-
-# ingest the bundled sample claim
-node dist/cli.js ingest samples/sample-837.txt
-node dist/cli.js list
-node dist/cli.js export <claimId>
-node dist/cli.js raw <claimId>
-node dist/cli.js summary <claimId>
-
-# open the exported page (also opens in any browser, fully offline)
-#   output/claim-<id>.html
-```
-
-Run the end-to-end smoke test (parser, KB round-trip, retrieval accuracy,
-persistence, HTML generation):
-
-```bash
-npm test
-```
-
-### HTTP API
-
-| Method | Path                              | Description                                    |
-| ------ | --------------------------------- | ---------------------------------------------- |
-| GET    | `/`                               | Index page: claim list + paste-to-ingest form  |
-| POST   | `/api/claims`                     | Ingest a claim (raw text or JSON `{claim}`)    |
-| GET    | `/api/claims`                     | List ingested claims                           |
-| GET    | `/api/claims/:id`                 | Claim metadata                                 |
-| GET    | `/api/claims/:id/raw`             | Reconstructed raw 837 text (from the vector DB)|
-| GET    | `/api/claims/:id/summary`         | Plain-English claim summary (`?deidentify=1` redacts PHI)|
-| POST   | `/api/claims/:id/export`          | Generate the static HTML (JSON reply)          |
-| GET    | `/files/:name`                    | Serve an exported HTML (lazy-generated)        |
-| GET    | `/api/search?q=&scope=&k=`        | Similarity search over the vector DB (RAG demo)|
-| GET    | `/openapi.json`                   | OpenAPI 3.0 document (spec of this API)        |
 ## The exported page
 
 1200px max content width, two side-by-side cards (stacked on narrow screens):
@@ -202,13 +511,15 @@ layout used by 837 claims:
   without a BAA + data-flow review).
 - **The bundled sample is synthetic** (`samples/sample-837.txt` uses fake
   payer/provider/claim numbers), so normal dev/test use does not involve PHI.
-- `/files/` path handling is traversal-safe (`path.basename` + `.html` only),
-  and ingest bodies are capped at 20 MB.
+- `/files/` path handling is traversal-safe (`path.basename` + `.html` only,
+  `src/routes/files.ts:17`), and ingest bodies are capped at 20 MB
+  (`src/http/respond.ts:58`).
 
 ### Why it is NOT HIPAA-safe as-is
 
-1. **No authentication** (`src/server.ts`): the request handler never checks
-   who is asking. Anyone who can reach the port can ingest, list, read,
+1. **No authentication** (`src/routes/*.ts`, dispatched by `handle()` in
+   `src/http/router.ts`): no handler ever checks who is asking. Anyone who can
+   reach the port can ingest, list, read,
    export, and search. → §164.312(a)(1) access control, §164.312(a)(2)(i)
    unique user identification.
 2. **No authorization / no claim-view permissions**: there is no notion of
@@ -216,8 +527,8 @@ layout used by 837 claims:
    enumerates *all* claims, and `GET /files/<name>` serves *any* exported
    HTML — with lazy generation on first request. → §164.308(a)(4) access
    management, and Privacy Rule minimum-necessary (§164.502(b)).
-3. **No transport encryption**: plain HTTP only (`http.createServer`, no
-   TLS) → §164.312(e)(1) transmission security.
+3. **No transport encryption**: plain HTTP only — `http.createServer` in
+   `src/server.ts`, no TLS → §164.312(e)(1) transmission security.
 4. **PHI at rest is unencrypted plaintext**: `data/vectorstore.json` stores
    every ingested segment's **raw text** (`text: seg.raw`) plus claim
    metadata, and each `output/claim-*.html` is a self-contained copy of the
@@ -225,17 +536,19 @@ layout used by 837 claims:
    No disk- or field-level encryption → §164.312(a)(1)(ii)(A) (addressable).
 
 5. **Search is a PHI-content oracle**: `GET /api/search?scope=seg` (or
-   `all`) returns raw segment text (up to 400 chars) for any ingested claim —
-   anyone can query across all claims' PHI content.
+   `all`) — `searchClaims()` in `src/services/search.ts` — returns raw segment
+   text (up to 400 chars) for any ingested claim, so anyone can query across
+   all claims' PHI content.
 6. **No audit controls**: only a stdout request line
-   (`method url -> status ms`), no identity, not stored, not protected →
-   §164.312(b).
+   (`method url -> status ms`, from `handle()` in `src/http/router.ts`) — no
+   identity, not stored, not protected → §164.312(b).
 7. **No session management** (no inactivity timeout / automatic logoff) →
    §164.312(a)(1)(ii)(B).
 8. **No integrity or contingency safeguards**: a single JSON file, no
    checksums, no backup/DR story → §164.312(c)(1), §164.308(a)(7).
 9. **Defaults widen exposure**: the server binds to `0.0.0.0` by default
-   (`HOST` env), and 500 responses echo internal `err.message` to the client.
+   (`HOST` env in `src/server.ts`), and 500 responses echo internal
+   `err.message` to the client (`handle()` in `src/http/router.ts`).
 
 ### Making it safe: a wrapping API / proxy that enforces claim-view permissions
 
@@ -438,11 +751,13 @@ the database rows.
 2. **Observability.** Structured JSON logs with request IDs (log `claimId`
    — metadata — never raw segment text), request/latency metrics (a
    `/metrics` endpoint or log-based), alerting on 5xx rate and slow
-   searches; stop echoing `err.message` in 500 responses — return a
-   generic error with a request ID and log the detail server-side.
+   searches; stop echoing `err.message` in 500 responses (`handle()` in
+   `src/http/router.ts`) — return a generic error with a request ID and log the
+   detail server-side.
 3. **API hardening.** Rate limiting per identity, strict content-type on
    ingest, `Cache-Control: no-store` on all PHI responses, request IDs in
-   responses; keep CORS off. The 20 MB body cap moves to the wrapper.
+   responses; keep CORS off. The 20 MB body cap (`readBody()` in
+   `src/http/respond.ts`) moves to the wrapper.
 4. **Data lifecycle.** Checksums at ingest (integrity), a retention policy
    + secure deletion (claims, segments, and exported objects shredded
    together), encrypted backups + a DR runbook for the data tier.
@@ -458,6 +773,12 @@ the database rows.
 
 ## Project layout
 
+Two views of the same territory: the file tree first, then an index of the
+symbols this README talks about. Anything **external** — sources consulted
+while building this — is in [References](#references).
+
+### Files
+
 ```
 server.ts             entry point (boots the server)
 cli.ts                small CLI: list / ingest / export
@@ -471,7 +792,19 @@ src/rag.ts            retrieval + labeling pipeline
 src/summary.ts        plain-English claim summary (full + de-identified)
 src/generate.ts       self-contained HTML generator (React baked in)
 src/vendor.ts         one-time download of the React UMD bundles
-src/server.ts         HTTP API + index page
+src/store.ts          vector DB singleton + claim ids + KB seeding
+src/http/router.ts    route table + dispatch (404/405/500 handling, access log)
+src/http/respond.ts   reply helpers handlers use (sendJson/sendHtml/readBody, HttpError)
+src/services/claims.ts  claim operations the routes call (ingest/list/meta/raw/summary/export)
+src/services/search.ts  vector-DB similarity search
+src/routes/index.ts   THE ROUTE TABLE (one register*Routes call per resource)
+src/routes/app.ts     GET / | GET /healthz | GET /openapi.json
+src/routes/claims.ts  the six /api/claims* endpoints
+src/routes/files.ts   GET /files/:name (exports, generated lazily)
+src/routes/search.ts  GET /api/search
+src/routes/deps.ts    what routes are injected (vector DB, output dir)
+src/web/indexPage.ts  the index page markup
+src/server.ts         boot only: vendor bundles, load DB, seed KB, listen
 test/smoke.ts         end-to-end smoke test
 samples/sample-837.txt  example 837P (005010X222) claim
 openapi.json            OpenAPI 3.0 spec (served at /openapi.json, copied to dist/ at build)
@@ -479,6 +812,52 @@ data/                 vector DB (generated, git-ignored)
 output/               exported HTML files (generated, git-ignored)
 vendor/               React UMD bundles (downloaded, git-ignored)
 ```
+
+### Symbols
+
+Names, not line numbers: a line number rots the moment a handler above it gains
+a line, and nothing in CI checks them. Symbol names keep working because grep
+doesn't care where the code moved —
+`grep -n 'listClaims' src/services/claims.ts`. The one place this README keeps
+precise line numbers is the [response-code table](#response-codes-the-router-owns),
+where the number *is* the claim being made.
+
+**Routing / HTTP layer**
+
+| File | Symbols |
+| --- | --- |
+| `src/server.ts` | `PORT` / `HOST` (why the server binds `0.0.0.0`), `logStartup()` (the banner), `boot()`, `http.createServer(router.asHandler())` |
+| `src/http/router.ts` | `Router` — `get` / `post` / `add`, `list()`, `handle()`, `asHandler()`; `compile()` (`:name{regex}` → `RegExp`), `decodeSegment()`, `toOpenApiPath()`, `param()`. The 404, the 405 + `Allow`, the `HttpError` → status mapping and the access log all live in `handle()` |
+| `src/http/respond.ts` | `HttpError`, `notFoundClaim()`, `sendJson()`, `sendHtml()`, `readBody()` (20 MB cap → 413) |
+
+**Route table and handlers**
+
+| File | Symbols |
+| --- | --- |
+| `src/routes/index.ts` | `registerRoutes()`, `createRouter({ db, outputDir })` (the injection the tests use) |
+| `src/routes/deps.ts` | `AppDeps` — what a route is handed (`db`, `outputDir`) |
+| `src/routes/app.ts` | the `/`, `/healthz`, `/openapi.json` routes |
+| `src/routes/claims.ts` | `ID` (the `:claimId{…}` path const), `readClaimText()`, `exportResponse()`, `registerClaimRoutes()` |
+| `src/routes/files.ts` | `registerFileRoutes()` — `path.basename()` guard, `.html`-only guard, lazy generation |
+| `src/routes/search.ts` | the `/api/search` route: `?q=` / `?scope=` / `?k=` parsing, `Missing ?q=` → 400 |
+
+**Services, state, and the exported page**
+
+| File | Symbols |
+| --- | --- |
+| `src/services/claims.ts` | `ingestClaim()`, `loadLabeledClaim()`, `exportClaim()`, `getMeta()`, `listClaims()`, `getRawClaim()` |
+| `src/services/search.ts` | `searchClaims()`, `normalizeScope()`, `parseLimit()` |
+| `src/store.ts` | `store` singleton (`data/vectorstore.json`), `newClaimId()` (why ids look like `837-mwp63njn-622b`), `seedKnowledgeBase()` |
+| `src/vectorstore.ts` | `VectorStore` — the state seam to swap for a real DB |
+| `src/web/indexPage.ts` | `indexHtml()` |
+| `src/parse837.ts` | `parse837()` — throws on an empty / segment-less claim (→ 400 at ingest) |
+
+**Spec and tests**
+
+| File | What to look at |
+| --- | --- |
+| `openapi.json` | `components.responses.Error405` (documents the `Allow` header) and `Error413`, referenced by every operation |
+| `test/smoke.ts` | step 4 (reuses `loadLabeledClaim()`), step 10 (route table ⇄ spec, both directions), step 11 (every route over real HTTP against a temp DB + temp output dir), step 12 (every `file:line` citation in this README), step 13 (KB size and the zero-runtime-dependency claim) |
 
 ## References
 
@@ -499,3 +878,21 @@ External references consulted while building this project:
   the field names and descriptions in `src/knowledge837.ts` (ISA, GS, ST,
   BHT, N1, N3, N4, HL, CLM, SV1, L, ALX, NT, SBR, BAI, SE, GE, IEA and
   related segments).
+- **Routing refactor (the split of `server.ts` into `src/http`, `src/routes`,
+  `src/services`)** — no external source. Nothing outside this repo was
+  consulted, and no third-party routing code was copied or adapted: the
+  router, reply helpers, services, and tests use only the Node standard
+  library (`http`, `fs`, `path`, `os`, `crypto`, `assert` — smoke step 13
+  asserts that every non-relative import in the project resolves to one),
+  plus the conventions already in this codebase.
+  `package.json` dependencies are unchanged.
+
+## License
+
+MIT, as declared in `package.json` (`"license": "MIT"`). The package is
+`"private": true`, so it is not published to npm.
+
+Two things to settle before distributing this code: the repository has no
+`LICENSE` file yet (add the MIT text with the copyright holder named), and the
+React / ReactDOM UMD bundles it vendors into `vendor/` are MIT-licensed
+upstream — see [References](#references).

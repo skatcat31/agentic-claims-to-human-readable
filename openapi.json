@@ -14,7 +14,8 @@
         "operationId": "indexPage",
         "summary": "Index page: claim list + paste-to-ingest form",
         "responses": {
-          "200": { "description": "HTML index page", "content": { "text/html": { "schema": { "type": "string" } } } }
+          "200": { "description": "HTML index page", "content": { "text/html": { "schema": { "type": "string" } } } },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -31,14 +32,17 @@
         },
         "responses": {
           "201": { "description": "Ingested", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IngestResult" } } } },
-          "400": { "$ref": "#/components/responses/Error400" }
+          "400": { "$ref": "#/components/responses/Error400" },
+          "413": { "$ref": "#/components/responses/Error413" },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       },
       "get": {
         "operationId": "listClaims",
         "summary": "List ingested claims",
         "responses": {
-          "200": { "description": "All claim summaries", "content": { "application/json": { "schema": { "type": "object", "properties": { "claims": { "type": "array", "items": { "$ref": "#/components/schemas/ClaimListItem" } } } } } } }
+          "200": { "description": "All claim summaries", "content": { "application/json": { "schema": { "type": "object", "properties": { "claims": { "type": "array", "items": { "$ref": "#/components/schemas/ClaimListItem" } } } } } } },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -49,7 +53,8 @@
         "summary": "Claim metadata",
         "responses": {
           "200": { "description": "Metadata", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClaimMeta" } } } },
-          "404": { "$ref": "#/components/responses/Error404" }
+          "404": { "$ref": "#/components/responses/Error404" },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -61,7 +66,8 @@
         "description": "Normalized by the parser: line breaks became spaces and the ISA end-of-interchange control marker is not preserved byte-for-byte.",
         "responses": {
           "200": { "description": "Raw claim", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RawClaim" } } } },
-          "404": { "$ref": "#/components/responses/Error404" }
+          "404": { "$ref": "#/components/responses/Error404" },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -75,7 +81,8 @@
         ],
         "responses": {
           "200": { "description": "Summary", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClaimSummary" } } } },
-          "404": { "$ref": "#/components/responses/Error404" }
+          "404": { "$ref": "#/components/responses/Error404" },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -86,7 +93,8 @@
         "summary": "Generate the static HTML (JSON reply)",
         "responses": {
           "200": { "description": "Export created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExportResult" } } } },
-          "404": { "$ref": "#/components/responses/Error404" }
+          "404": { "$ref": "#/components/responses/Error404" },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       },
       "post": {
@@ -94,7 +102,8 @@
         "summary": "Generate the static HTML (JSON reply) — POST variant",
         "responses": {
           "200": { "description": "Export created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ExportResult" } } } },
-          "404": { "$ref": "#/components/responses/Error404" }
+          "404": { "$ref": "#/components/responses/Error404" },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -108,7 +117,8 @@
         "responses": {
           "200": { "description": "Self-contained HTML (React baked in)", "content": { "text/html": { "schema": { "type": "string" } } } },
           "400": { "description": "Only .html files can be served", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
-          "404": { "description": "No such export / claim", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+          "404": { "description": "No such export / claim", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -123,7 +133,8 @@
         ],
         "responses": {
           "200": { "description": "Hits", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SearchResults" } } } },
-          "400": { "$ref": "#/components/responses/Error400" }
+          "400": { "$ref": "#/components/responses/Error400" },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -132,7 +143,8 @@
         "operationId": "healthz",
         "summary": "Health check",
         "responses": {
-          "200": { "description": "Status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthStatus" } } } }
+          "200": { "description": "Status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HealthStatus" } } } },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     },
@@ -141,7 +153,8 @@
         "operationId": "openApiSpec",
         "summary": "This OpenAPI document",
         "responses": {
-          "200": { "description": "OpenAPI 3.0 document (JSON)", "content": { "application/json": { "schema": { "type": "object" } } } }
+          "200": { "description": "OpenAPI 3.0 document (JSON)", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "405": { "$ref": "#/components/responses/Error405" }
         }
       }
     }
@@ -152,7 +165,9 @@
     },
     "responses": {
       "Error400": { "description": "Bad request", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
-      "Error404": { "description": "Not found", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+      "Error404": { "description": "Not found", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Error405": { "description": "Method not allowed (the path exists; the Allow header lists the supported methods)", "headers": { "Allow": { "description": "Comma-separated supported methods for this path", "schema": { "type": "string" } } }, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Error413": { "description": "Request body too large", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
     },
     "schemas": {
       "Error": { "type": "object", "properties": { "error": { "type": "string" } }, "required": [ "error" ] },
