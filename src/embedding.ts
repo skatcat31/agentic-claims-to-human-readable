@@ -15,6 +15,18 @@ export type SparseVec = Array<[number, number]>;
 
 const DIM = 1024;
 
+/**
+ * A key is hashed twice: once for its bucket, once with this salt appended —
+ * the low bit of the second hash decides whether the token adds to or
+ * subtracts from that bucket. Salting keeps bucket and sign independent,
+ * which is what stops every collision from pushing in the same direction.
+ */
+const SIGN_SALT = '\u0001';
+
+/** How much a unigram / a bigram contributes to its bucket. */
+const UNIGRAM_WEIGHT = 1.0;
+const BIGRAM_WEIGHT = 0.5;
+
 function fnv1a(str: string): number {
   let h = 2166136261 >>> 0;
   for (let i = 0; i < str.length; i++) {
@@ -40,12 +52,12 @@ export function embedSparse(text: string, dim: number = DIM): SparseVec {
   const buckets = new Map<number, number>();
   const add = (key: string, weight: number): void => {
     const b = fnv1a(key) % dim;
-    const sign = fnv1a(key + '\u0001') & 1 ? 1 : -1;
+    const sign = fnv1a(key + SIGN_SALT) & 1 ? 1 : -1;
     buckets.set(b, (buckets.get(b) ?? 0) + sign * weight);
   };
-  for (const t of toks) add('t:' + t, 1.0);
+  for (const t of toks) add('t:' + t, UNIGRAM_WEIGHT);
   for (let i = 0; i + 1 < toks.length; i++) {
-    add('g:' + toks[i] + '_' + toks[i + 1], 0.5);
+    add('g:' + toks[i] + '_' + toks[i + 1], BIGRAM_WEIGHT);
   }
   let norm = 0;
   for (const v of buckets.values()) norm += v * v;

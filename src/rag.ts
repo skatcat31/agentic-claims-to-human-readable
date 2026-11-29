@@ -20,6 +20,16 @@ import { ParsedClaim } from './parse837';
 
 const pad2 = (n: number): string => String(n).padStart(2, '0');
 
+/**
+ * How many element codes the segment-spec query synthesizes (`<id>01` …
+ * `<id>12`). Long enough to cover every segment the KB documents, short
+ * enough that the codes stay the strongest signal in the query.
+ */
+const SPEC_QUERY_CODES = 12;
+
+/** How many KB candidates to consider before declaring a segment undefined. */
+const SPEC_SEARCH_LIMIT = 5;
+
 export interface LabelStats {
   labeledElements: number;
   totalElements: number;
@@ -32,19 +42,27 @@ export interface SpecHit {
 }
 
 /**
- * Retrieve the field-definition spec for one segment ID from the vector
- * DB knowledge base (top-k similarity search, then match on segment ID).
+ * The query that finds one segment's KB chunk.
  *
- * The query mirrors the KB chunk structure — the `SEG <id>` header plus
- * the expected element codes (`<id>01`, `<id>02`, ...) — so the correct
- * chunk shares a strong, distinctive signal while other chunks share
- * little beyond the generic `seg` token.
+ * It mirrors the chunk structure — the `SEG <id>` header plus the expected
+ * element codes (`<id>01`, `<id>02`, ...) — so the correct chunk shares a
+ * strong, distinctive signal while other chunks share little beyond the
+ * generic `seg` token. Exported because test/smoke.ts asserts against this
+ * exact string rather than re-implementing it.
+ */
+export function segmentSpecQuery(segId: string): string {
+  const codes: string[] = [];
+  for (let i = 1; i <= SPEC_QUERY_CODES; i++) codes.push(segId + pad2(i));
+  return 'SEG ' + segId + ' ' + segId + ' ' + codes.join(' ');
+}
+
+/**
+ * Retrieve the field-definition spec for one segment ID from the vector
+ * DB knowledge base: top-k similarity search first, then the KB record
+ * keyed to that segment id (see the note below for why both).
  */
 export function retrieveSegmentSpec(store: VectorStore, segId: string): SpecHit | null {
-  const codes: string[] = [];
-  for (let i = 1; i <= 12; i++) codes.push(segId + String(i).padStart(2, '0'));
-  const query = 'SEG ' + segId + ' ' + segId + ' ' + codes.join(' ');
-  const hits = store.search(query, { limit: 5, type: 'kb' });
+  const hits = store.search(segmentSpecQuery(segId), { limit: SPEC_SEARCH_LIMIT, type: 'kb' });
   for (const hit of hits) {
     const spec = parseKbChunk(hit.text);
     if (spec && spec.segId.toUpperCase() === segId.toUpperCase()) return { spec, score: hit.score };

@@ -18,6 +18,7 @@ import {
   loadLabeledClaim,
 } from '../services/claims';
 import { buildClaimSummary } from '../summary';
+import { isOn } from '../flags';
 import { AppDeps } from './deps';
 
 /** Claim ids are minted by `newClaimId()`; nothing else is accepted. */
@@ -90,7 +91,7 @@ export function registerClaimRoutes(r: Router, d: AppDeps): void {
     const claimId = param(c, 'claimId');
     const claim = loadLabeledClaim(d.db, claimId);
     if (!claim) throw notFoundClaim(claimId);
-    const deidentify = ['1', 'true'].includes(c.query.get('deidentify') ?? '');
+    const deidentify = isOn(c.query.get('deidentify'));
     sendJson(c.res, 200, { claimId, ...buildClaimSummary(claim.segments, { deidentify }) });
   });
 

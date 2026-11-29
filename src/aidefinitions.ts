@@ -23,6 +23,7 @@ import { VectorStore } from './vectorstore';
 import { ParsedSegment } from './parse837';
 import { parseKbChunk, ParsedSpec } from './knowledge837';
 import { retrieveSegmentSpec } from './rag';
+import { isOff } from './flags';
 
 export interface AIConfig {
   /** Full URL of an OpenAI-compatible chat-completions endpoint. */
@@ -51,7 +52,7 @@ export function aiConfigFromEnv(env: NodeJS.ProcessEnv = process.env): AIConfig 
     timeoutMs: parseInt((env.AI_TIMEOUT_MS ?? '').trim(), 10) || 30000,
     // AI_ENABLE_THINKING=0 (or false/no/off) asks vLLM/Qwen3-style
     // deployments to answer without a chain-of-thought trace.
-    disableThinking: ['0', 'false', 'no', 'off'].includes((env.AI_ENABLE_THINKING ?? '').trim().toLowerCase()),
+    disableThinking: isOff(env.AI_ENABLE_THINKING),
   };
 }
 
@@ -275,8 +276,14 @@ export function extractKbChunk(raw: string): string | null {
   return null;
 }
 
-/** Closing answer-separator tag emitted by reasoning deployments (built from char codes to keep escapes explicit). */
-const THINK_END = String.fromCharCode(92) + 'r/ending';
+/**
+ * The closing answer-separator tag some reasoning deployments write between
+ * the chain of thought and the final answer: the nine characters
+ * `\r/ending` — a literal backslash then `r/ending`, *not* a carriage
+ * return. Exported so test/smoke.ts can build a realistic trace instead of
+ * reconstructing it from character codes.
+ */
+export const THINK_END = '\\r/ending';
 
 /** Extract the last contiguous SEG/EL block from one piece of text. */
 function chunkFromText(text: string): string | null {

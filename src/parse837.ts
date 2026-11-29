@@ -44,16 +44,61 @@ export interface ParsedClaim {
   raw: string;
 }
 
-// Known element counts per segment ID (005010X222 / 004010X222).
+/**
+ * Maximum element count per segment (005010X222 / 004010X222 837P).
+ *
+ * The parser pads every segment out to this length, so a field always sits
+ * at its standard position: a claim that omits CLM09 still shows CLM09 as
+ * blank rather than shifting CLM10 up into its place. One entry per line so
+ * a wrong value is visible in a diff.
+ */
 export const SEGMENT_LENGTHS: Readonly<Record<string, number>> = {
-  ISA: 15, GS: 7, ST: 3, SE: 2, BHT: 5, HOID: 3, DTM: 3,
-  N1: 11, N3: 5, N4: 4, HL: 2,
-  CLM: 9, SV1: 2, L: 2, ALX: 7, NT: 3,
-  SBR: 11, BAI: 9,
-  FFS: 6, CAS: 4, CUR: 2, REF: 3, PER: 6, N7: 7, N8: 14, N9: 3,
-  RDM: 3, CQ1: 2, EQT: 2, LQ1: 2, LQ2: 2,
-  AK1: 5, AK3: 5, AK4: 4, CR1: 2, CR2: 4, RFA: 2,
-  GE: 2, IEA: 2,
+  // Envelope: interchange, functional group, transaction set
+  ISA: 15,
+  GS: 7,
+  ST: 3,
+  SE: 2,
+  GE: 2,
+  IEA: 2,
+  // Claim header
+  BHT: 5,
+  HOID: 3,
+  DTM: 3,
+  // Hierarchical levels
+  HL: 2,
+  // Parties and addresses
+  N1: 11,
+  N3: 5,
+  N4: 4,
+  N7: 7,
+  N8: 14,
+  N9: 3,
+  // Claim, subscriber and service/policy lines
+  CLM: 9,
+  SBR: 11,
+  BAI: 9,
+  SV1: 2,
+  L: 2,
+  ALX: 7,
+  NT: 3,
+  // Supporting segments the parser accepts
+  FFS: 6,
+  CAS: 4,
+  CUR: 2,
+  REF: 3,
+  PER: 6,
+  RDM: 3,
+  CQ1: 2,
+  EQT: 2,
+  LQ1: 2,
+  LQ2: 2,
+  // Acknowledgement segments
+  AK1: 5,
+  AK3: 5,
+  AK4: 4,
+  CR1: 2,
+  CR2: 4,
+  RFA: 2,
 };
 
 function normalize(raw: string): string {
