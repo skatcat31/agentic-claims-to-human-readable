@@ -188,6 +188,14 @@ curl -s 'localhost:8370/api/claims/837-mx1510j1-66d8/summary?deidentify=1'
 #   + "usedElements": ["CLM01","CLM04","SV102","SBR03", …]   # what it read
 ```
 
+`usedElements` is the minimum-necessary record: **every element the summary
+read**, which is not always what it printed — the age may come from `SBR06`
+while `CLM07` was read as well, and a line priced from `L02` (a loop with no
+`ALX`) lists `L02`. Those elements are declared once, in the field table at the
+top of `src/summary.ts`, and the reader records each code as it reads it, so the
+list cannot drift from the reads it describes; smoke step 7 pins it element by
+element.
+
 Export — or skip this and just fetch the file, it is generated lazily:
 
 ```bash
@@ -897,6 +905,7 @@ where the number *is* the claim being made.
 | `src/web/indexPage.ts` | `indexHtml()`, `claimRows()` |
 | `src/web/assets.ts` | `webAsset()`, `indexTemplate()`, `claimViewCss()`, `claimViewJs()` |
 | `src/parse837.ts` | `parse837()` — throws on an empty / segment-less claim (→ 400 at ingest) |
+| `src/summary.ts` | `buildClaimSummary()`, and `F` — the element table every read goes through |
 
 **Spec and tests**
 
