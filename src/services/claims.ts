@@ -16,7 +16,11 @@ import { buildHtml } from '../generate';
 import { OUTPUT_DIR } from '../paths';
 import { newClaimId } from '../store';
 
-/** Metadata stored for every ingested claim. */
+/**
+ * Metadata stored for every ingested claim, as one 'meta' record keyed
+ * `claimId:meta:META:0`. The writer and the readers all use the two
+ * constants below, because a 'meta' record is only findable if they agree.
+ */
 export interface ClaimMeta {
   claimId: string;
   createdAt: string;
@@ -25,6 +29,9 @@ export interface ClaimMeta {
   bytes: number;
   fileName: string;
 }
+
+const META_SEG_ID = 'META';
+const META_SEG_INDEX = 0;
 
 /** Result of generating the static HTML for a claim. */
 export interface ExportResult {
@@ -77,8 +84,8 @@ export async function ingestClaim(db: VectorStore, rawText: string): Promise<Ing
   db.add({
     claimId,
     type: 'meta',
-    segId: 'META',
-    segIndex: 0,
+    segId: META_SEG_ID,
+    segIndex: META_SEG_INDEX,
     text: 'claim metadata ' + claimId,
     meta,
   });
@@ -143,23 +150,27 @@ export function exportClaim(
     stats,
   });
 
-  const metaRec = db.get(claimId, 'meta', 'META', 0);
-  const fileName = (metaRec && (metaRec.meta as ClaimMeta).fileName) || 'claim-' + claimId + '.html';
+  const fileName = getMeta(db, claimId)?.fileName || 'claim-' + claimId + '.html';
   fs.mkdirSync(outputDir, { recursive: true });
   const filePath = path.join(outputDir, fileName);
   fs.writeFileSync(filePath, html, 'utf8');
   return { claimId, fileName, filePath, stats };
 }
 
+/**
+ * The ClaimMeta `ingestClaim` wrote, or null for an unknown claim. The store
+ * keeps metadata as opaque JSON, so this is the one place that states what a
+ * 'meta' record holds (see VectorRecord) - readers get a type, not a cast.
+ */
 export function getMeta(db: VectorStore, claimId: string): ClaimMeta | null {
-  const rec = db.get(claimId, 'meta', 'META', 0);
-  return rec ? (rec.meta as ClaimMeta) : null;
+  const rec = db.get<ClaimMeta>(claimId, 'meta', META_SEG_ID, META_SEG_INDEX);
+  return rec ? rec.meta : null;
 }
 
 /** Every ingested claim, newest metadata as stored by `ingestClaim`. */
 export function listClaims(db: VectorStore): ClaimListItem[] {
-  return db.listMeta().map((r) => {
-    const meta = r.meta as ClaimMeta;
+  return db.listMeta<ClaimMeta>().map((r) => {
+    const meta = r.meta;
     return {
       claimId: meta.claimId,
       segmentCount: meta.segmentCount,

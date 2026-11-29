@@ -250,6 +250,7 @@ path are fixed by `src/paths.ts` (the browser assets resolve the same way from
 | `400 {"error":"JSON body must include a \"claim\" string"}` | JSON body without a non-empty `claim` / `raw` / `text` field |
 | `413 {"error":"Body too large"}` | ingest body above 20 MB — split the interchange |
 | `404 {"error":"Claim not found: …"}` | that id is not in `data/vectorstore.json`: the store was cleared, or you are talking to a different checkout |
+| Server refuses to start: `corrupt vector DB: … has no records array` | `data/vectorstore.json` was hand-edited or truncated by a hard kill — restore a backup, or use `rm -rf data output` below. It refuses rather than starting empty, because an empty-looking store is how a lost data file gets mistaken for a wiped one |
 | Export looks stale or was deleted | nothing to do — `GET /files/<name>` regenerates it; delete `output/claim-<id>.html` to force a rebuild |
 | `GET /api/search` returns no hits | `scope=kb` only matches KB text — try another `q=`, or `scope=all` (**PHI**) |
 | Want a clean slate | `rm -rf data output` — both are git-ignored; claim ids and exports are the only things lost |

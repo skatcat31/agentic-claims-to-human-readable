@@ -78,3 +78,23 @@ export function silentAiServer(reasoning: string, everyMs = 50): http.Server {
     }, everyMs);
   });
 }
+
+/**
+ * 200 + JSON that is not a chat completion: a proxy answering OK with its own
+ * error envelope. `choices` is present but not an array, and the reason lives
+ * under a key the client never asked for — nothing here is a shape the client
+ * may assume, so it has to be reported rather than crashed on.
+ */
+export function notAChatCompletionServer(): http.Server {
+  return http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        error: { type: 'proxy_failure', message: 'upstream rejected the request' },
+        choices: 'unavailable',
+      })
+    );
+  });
+}
+

@@ -20,25 +20,35 @@ import { embedSparse, cosine, DIM, SparseVec } from './embedding';
 
 export type RecordType = 'kb' | 'seg' | 'meta';
 
-export interface VectorRecord {
+/**
+ * A stored record.
+ *
+ * `meta` is plain JSON that the store never interprets, so its shape is a
+ * contract between whoever wrote the record and whoever reads it back - for
+ * 'meta' records that contract is ClaimMeta (see src/services/claims.ts).
+ * Read it through get()/listMeta() with a type argument rather than casting
+ * `record.meta` at each call site: the shape is asserted in one place, and
+ * readers see a real type.
+ */
+export interface VectorRecord<M extends object = object> {
   id: string;
   claimId: string;
   type: RecordType;
   segId: string;
   segIndex: number;
   text: string;
-  meta: object;
+  meta: M;
   vector: SparseVec;
 }
 
-export interface AddOptions {
+export interface AddOptions<M extends object = object> {
   id?: string;
   claimId: string;
   type: RecordType;
   segId: string;
   segIndex?: number;
   text: string;
-  meta?: object;
+  meta?: M;
 }
 
 export interface SearchOptions {
@@ -49,6 +59,17 @@ export interface SearchOptions {
 }
 
 export type ScoredRecord = VectorRecord & { score: number };
+
+/**
+ * One property of a parsed JSON value, or undefined when the value is not an
+ * object. Exists so reading a file off disk goes through `unknown` and a check
+ * instead of an assertion about a shape nobody verified.
+ */
+function jsonProp(value: unknown, key: string): unknown {
+  return typeof value === 'object' && value !== null
+    ? (value as Record<string, unknown>)[key]
+    : undefined;
+}
 
 export class VectorStore {
   readonly file: string;
@@ -65,8 +86,13 @@ export class VectorStore {
 
   async load(): Promise<void> {
     if (fs.existsSync(this.file)) {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as { records?: VectorRecord[] };
-      this.records = raw.records ?? [];
+      const records = jsonProp(JSON.parse(fs.readFileSync(this.file, 'utf8')), 'records');
+      // This file is ours, but it is also hand-editable and it can truncate on
+      // a hard kill. An absent `records` is an empty DB (a store that was never
+      // saved); anything that is not an array is named, not half-loaded.
+      if (records === undefined) this.records = [];
+      else if (Array.isArray(records)) this.records = records as VectorRecord[];
+      else throw new Error('corrupt vector DB: ' + this.file + ' has no records array');
     }
     this._index();
   }
@@ -81,7 +107,7 @@ export class VectorStore {
   }
 
   /** Insert a record (idempotent on the logical key). */
-  add(opts: AddOptions): VectorRecord {
+  add<M extends object = object>(opts: AddOptions<M>): VectorRecord {
     const record: VectorRecord = {
       id: opts.id ?? crypto.randomBytes(8).toString('hex'),
       claimId: opts.claimId,
@@ -106,7 +132,7 @@ export class VectorStore {
    * src/aidefinitions.ts) to refresh an existing definition instead of
    * adding a duplicate.
    */
-  upsert(opts: AddOptions): VectorRecord {
+  upsert<M extends object = object>(opts: AddOptions<M>): VectorRecord {
     const key = opts.claimId + ':' + opts.type + ':' + opts.segId + ':' + (opts.segIndex ?? -1);
     const existing = this.byKey.get(key);
     if (existing) {
@@ -139,16 +165,30 @@ export class VectorStore {
       .sort((a, b) => a.segIndex - b.segIndex || (a.id < b.id ? -1 : 1));
   }
 
-  get(claimId: string, type: RecordType, segId: string, segIndex: number): VectorRecord | undefined {
-    return this.byKey.get(claimId + ':' + type + ':' + segId + ':' + segIndex);
+  /**
+   * The record stored under the logical key. `M` is the shape `meta` was
+   * written with - the store keeps metadata opaque, so this is where that
+   * opacity ends (see VectorRecord), which is also why callers ask for the type
+   * here instead of casting the payload themselves.
+   */
+  get<M extends object = object>(
+    claimId: string,
+    type: RecordType,
+    segId: string,
+    segIndex: number
+  ): VectorRecord<M> | undefined {
+    return this.byKey.get(claimId + ':' + type + ':' + segId + ':' + segIndex) as
+      | VectorRecord<M>
+      | undefined;
   }
 
   hasKb(): boolean {
     return this.records.some((r) => r.type === 'kb');
   }
 
-  listMeta(): VectorRecord[] {
-    return this.records.filter((r) => r.type === 'meta');
+  /** Every claim's metadata record (what `GET /api/claims` lists). */
+  listMeta<M extends object = object>(): VectorRecord<M>[] {
+    return this.records.filter((r) => r.type === 'meta') as VectorRecord<M>[];
   }
 
   count(): number {

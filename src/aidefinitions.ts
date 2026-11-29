@@ -152,6 +152,37 @@ export function kbFillPrompt(gap: KbGap, standard: string): string {
 const KB_CONTENT_CAP = 30000;
 
 /**
+ * What an endpoint sends back is the endpoint's business, not ours, so none of
+ * this asserts a shape: each helper takes `unknown`, checks the one thing it
+ * needs, and yields nothing when the JSON does not look like a chat completion.
+ * An `as` here would have claimed a structure that a misconfigured server - or a
+ * proxy answering 200 + JSON with an error page - never sent, and the code
+ * would have found out by crashing somewhere less specific.
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** `body`'s choices[0], or null when the body is not a chat completion. */
+function firstChoice(body: unknown): Record<string, unknown> | null {
+  if (!isRecord(body)) return null;
+  const choices = body.choices;
+  return Array.isArray(choices) && isRecord(choices[0]) ? choices[0] : null;
+}
+
+/** A nested object field, or null when absent or not an object. */
+function recordField(rec: Record<string, unknown> | null, key: string): Record<string, unknown> | null {
+  const value = rec ? rec[key] : undefined;
+  return isRecord(value) ? value : null;
+}
+
+/** A string field, or undefined when absent or not a string. */
+function stringField(rec: Record<string, unknown> | null, key: string): string | undefined {
+  const value = rec ? rec[key] : undefined;
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
  * Call the AI endpoint (OpenAI-compatible chat completions). The request
  * is STREAMED: reasoning models can spend minutes thinking before the
  * final answer is emitted, and a proxy with an idle/read timeout will cut
@@ -188,9 +219,8 @@ async function chatCompletion(cfg: AIConfig, prompt: string): Promise<string> {
     });
     if (!res.ok) throw new Error('AI endpoint returned HTTP ' + res.status);
     if ((res.headers.get('content-type') ?? '').includes('application/json')) {
-      const j = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-      const first = j.choices && j.choices.length ? j.choices[0] : undefined;
-      const jsonContent = first && first.message ? first.message.content : undefined;
+      const message = recordField(firstChoice(await res.json()), 'message');
+      const jsonContent = stringField(message, 'content');
       if (!jsonContent) throw new Error('AI response contained no message content');
       return jsonContent;
     }
@@ -210,14 +240,19 @@ async function chatCompletion(cfg: AIConfig, prompt: string): Promise<string> {
         const payload = t.slice(5).trim();
         if (payload === '[DONE]') continue;
         try {
-          const j = JSON.parse(payload) as {
-            choices?: { delta?: { content?: string; reasoning?: string; reasoning_content?: string } }[];
-          };
-          const delta = j.choices && j.choices.length ? j.choices[0].delta : undefined;
+          const delta = recordField(firstChoice(JSON.parse(payload)), 'delta');
           if (!delta) continue;
-          if (typeof delta.content === 'string' && content.length < KB_CONTENT_CAP) content += delta.content;
-          else if (typeof delta.reasoning === 'string') reasoningChars += delta.reasoning.length;
-          else if (typeof delta.reasoning_content === 'string') reasoningChars += delta.reasoning_content.length;
+          const piece = stringField(delta, 'content');
+          if (piece !== undefined && content.length < KB_CONTENT_CAP) {
+            content += piece;
+          } else {
+            // Not an answer (or the cap is reached): count the thinking
+            // instead, which is what turns a bare timeout into a diagnosable
+            // one at the end of the stream.
+            const thought =
+              stringField(delta, 'reasoning') ?? stringField(delta, 'reasoning_content');
+            if (thought !== undefined) reasoningChars += thought.length;
+          }
         } catch {
           // Ignore incomplete or non-JSON SSE lines.
         }
@@ -234,11 +269,13 @@ async function chatCompletion(cfg: AIConfig, prompt: string): Promise<string> {
   } catch (err) {
     // A thinking model usually ends the request in an abort, not in an empty
     // end-of-stream, so the AbortError has to carry the same diagnosis.
-    const cause = err && typeof err === 'object' ? (err as { cause?: { name?: string; message?: string } }).cause : undefined;
+    // Error.cause is `unknown` on purpose: the abort a timeout raises often
+    // carries the real reason one level down, if it carries anything at all.
+    const cause = isRecord(err) ? recordField(err, 'cause') : null;
     const text =
       (err instanceof Error ? err.message + ' ' + err.name : String(err)) +
       ' ' +
-      (cause ? (cause.name || '') + ' ' + (cause.message || '') : '');
+      (cause ? (stringField(cause, 'name') ?? '') + ' ' + (stringField(cause, 'message') ?? '') : '');
     if (/abort/i.test(text))
       throw new Error(
         'AI endpoint timed out after ' +

@@ -23,6 +23,7 @@ import { quiet, scratchStore, seedKb, SmokeState, Step } from '../helpers/fixtur
 import { aiEndpoint, withServer } from '../helpers/http';
 import {
   loopingAiServer,
+  notAChatCompletionServer,
   reasoningOnlyAiServer,
   silentAiServer,
   streamingAiServer,
@@ -299,6 +300,26 @@ async function thinkingTimeoutIsNamed(c: AiFillCase): Promise<void> {
   });
 }
 
+async function responseThatIsNotACompletionIsNamed(c: AiFillCase): Promise<void> {
+  // A proxy in front of the model can answer 200 + application/json with its
+  // own error envelope: `choices` present but not an array, no message, no
+  // content anywhere. The client reads that as an answer that never came - it
+  // must not read it as a property of a shape it assumed was there.
+  const store = await freshKbStore(c, 'kb-fill-not-a-completion');
+  await withServer(notAChatCompletionServer(), async (base) => {
+    const result = await ensureKbCoverage(
+      store,
+      c.claim.segments,
+      { endpoint: aiEndpoint(base), model: 'proxy', timeoutMs: 5000 },
+      quiet
+    );
+    assert.strictEqual(result.filled.length, 0, 'a response that is not a chat completion fills nothing');
+    assert.strictEqual(result.failed.length, 1, 'and it is reported as a failure, not a crash');
+    assert.ok(/no message content/.test(result.failed[0].error), 'naming what was missing: ' + result.failed[0].error);
+    assert.ok(!retrieveSegmentSpec(store, 'TRN'), 'a non-completion response must not add KB records');
+  });
+}
+
 /** What a well-behaved model wraps its answer in. */
 function fencedAnswer(chunk: string): string {
   return 'Here you go:\n```\n' + chunk + '\n```';
@@ -319,6 +340,7 @@ const SCENARIOS: { title: string; run: (c: AiFillCase) => Promise<void> }[] = [
   { title: 'idempotent', run: secondRunIsIdle },
   { title: 'no endpoint', run: noEndpointReportsTheGapAndWritesNothing },
   { title: 'fail-soft', run: failingEndpointFailsSoft },
+  { title: 'not a completion', run: responseThatIsNotACompletionIsNamed },
   { title: 'disableThinking', run: disableThinkingAsksTheEndpointToSkipTheTrace },
   { title: 'upsert', run: upsertReplacesInPlace },
   { title: 'content cap', run: runawayStreamIsStopped },
