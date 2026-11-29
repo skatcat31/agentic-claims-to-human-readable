@@ -53,9 +53,10 @@ compiler (dev dependency) are required.
    (`src/rag.ts`). Each element is then labeled with its field name +
    description.
 4. **Static HTML** — `src/generate.ts` bakes the React 18 + ReactDOM UMD
-   bundles (downloaded to `vendor/` on first run, `src/vendor.ts`), the
-   labeled claim payload, and a small React app into a single HTML file
-   under `output/`.
+   bundles (downloaded to `vendor/` on first run, `src/vendor.ts`), the claim
+   view's stylesheet and application script (real files in `src/web/assets/`,
+   read through `src/web/assets.ts`), and the labeled claim payload into a
+   single HTML file under `output/`.
 5. **Optional AI fill** — at ingest, segments the built-in KB does not define
    can be filled in from a configurable AI endpoint (off by default, never
    blocks ingestion): [AI knowledge-base fill](#ai-knowledge-base-fill-optional).
@@ -220,7 +221,8 @@ segments — **PHI**) or `all`; `k` defaults to 5 and is capped at 25.
 | `AI_API_KEY` / `AI_MODEL` / `AI_TIMEOUT_MS` / `AI_ENABLE_THINKING` | see that section | AI fill tuning — [AI knowledge-base fill](#ai-knowledge-base-fill-optional) |
 
 Those are the only knobs. `data/`, `output/`, `vendor/` and the `openapi.json`
-path are fixed by `src/paths.ts`; making them env-overridable is "Step 0" in
+path are fixed by `src/paths.ts` (the browser assets resolve the same way from
+`src/web/assets.ts`); making them env-overridable is "Step 0" in
 [Production readiness](#production-readiness).
 
 ## Troubleshooting
@@ -300,7 +302,7 @@ startup banner, the spec and the code cannot drift apart unnoticed.
 | services | `src/services/claims.ts` | `ingestClaim`, `listClaims`, `getMeta`, `getRawClaim`, `loadLabeledClaim`, `exportClaim` |
 | search service | `src/services/search.ts` | `searchClaims`, `normalizeScope`, `parseLimit` |
 | state | `src/store.ts` | `store` singleton, `newClaimId()`, `seedKnowledgeBase()` |
-| markup | `src/web/indexPage.ts` | `indexHtml()` (kept out of the route files) |
+| markup | `src/web/indexPage.ts`, `src/web/assets/` | `indexHtml()` fills the `<!--ROWS-->` marker in `index.html` (kept out of the route files) |
 
 A whole handler, start to finish (`src/routes/claims.ts`, `registerClaimRoutes()`):
 
@@ -835,9 +837,14 @@ src/routes/claims.ts  the six /api/claims* endpoints
 src/routes/files.ts   GET /files/:name (exports, generated lazily)
 src/routes/search.ts  GET /api/search
 src/routes/deps.ts    what routes are injected (vector DB, output dir)
-src/web/indexPage.ts  the index page markup
+src/web/indexPage.ts  builds the index page from its template
+src/web/assets.ts     reads the three browser files below into memory
+src/web/assets/index.html       index page (claim table + paste-to-ingest)
+src/web/assets/claim-view.css   styles for the exported claim view
+src/web/assets/claim-view.js    React app baked into every exported claim view
 src/server.ts         boot only: vendor bundles, load DB, seed KB, listen
 test/smoke.ts         end-to-end smoke test
+scripts/build-copy.js copies openapi.json + src/web/assets into dist/ (tsc emits only .js)
 samples/sample-837.txt  example 837P (005010X222) claim
 openapi.json            OpenAPI 3.0 spec (served at /openapi.json, copied to dist/ at build)
 data/                 vector DB (generated, git-ignored)
@@ -881,7 +888,8 @@ where the number *is* the claim being made.
 | `src/services/search.ts` | `searchClaims()`, `normalizeScope()`, `parseLimit()` |
 | `src/store.ts` | `store` singleton (`data/vectorstore.json`), `newClaimId()` (why ids look like `837-mwp63njn-622b`), `seedKnowledgeBase()` |
 | `src/vectorstore.ts` | `VectorStore` — the state seam to swap for a real DB |
-| `src/web/indexPage.ts` | `indexHtml()` |
+| `src/web/indexPage.ts` | `indexHtml()`, `claimRows()` |
+| `src/web/assets.ts` | `webAsset()`, `indexTemplate()`, `claimViewCss()`, `claimViewJs()` |
 | `src/parse837.ts` | `parse837()` — throws on an empty / segment-less claim (→ 400 at ingest) |
 
 **Spec and tests**
