@@ -47,7 +47,19 @@ export function retrieveSegmentSpec(store: VectorStore, segId: string): SpecHit 
   const hits = store.search(query, { limit: 5, type: 'kb' });
   for (const hit of hits) {
     const spec = parseKbChunk(hit.text);
-    if (spec && spec.segId === segId) return { spec, score: hit.score };
+    if (spec && spec.segId.toUpperCase() === segId.toUpperCase()) return { spec, score: hit.score };
+  }
+  // An AI-filled chunk is typically far longer than a hand-written one (all
+  // the standard positions plus a sentence of definition each), and cosine is
+  // L2-normalized, so a short chunk can outrank the segment's own chunk on a
+  // query that is mostly element codes. The KB record for this exact segment
+  // is keyed deterministically, so recover it instead of dropping every label
+  // in the segment. This cannot substitute a different segment: the stored
+  // chunk must still name this one.
+  const exact = store.get('kb', 'kb', segId, 0);
+  if (exact) {
+    const spec = parseKbChunk(exact.text);
+    if (spec && spec.segId.toUpperCase() === segId.toUpperCase()) return { spec, score: 1 };
   }
   // A similar-but-different segment (e.g. N8 vs N9) must never stand in for
   // this one: "not in the KB" beats "wrong definition" (a gap is something

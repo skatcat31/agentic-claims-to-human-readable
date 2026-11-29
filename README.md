@@ -231,6 +231,9 @@ path are fixed by `src/paths.ts`; making them env-overridable is "Step 0" in
 | `Cannot find module '…/dist/cli.js'` | nothing has been built — `npm run build`, or use `npm run cli -- …` |
 | First run is slow, then the export works | the React UMD bundles are fetched **once** from unpkg (jsDelivr fallback) into `vendor/`. Air-gapped: pre-place both files, URLs in [References](#references) |
 | `400 {"error":"Parse failed: …"}` | the body held no `~`-separated segments — check you posted the interchange itself, not a wrapper |
+| `[kb-fill] failed for X: AI endpoint timed out …` | the model is thinking instead of answering — `AI_ENABLE_THINKING=0`, or raise `AI_TIMEOUT_MS` if you want its chain-of-thought |
+| `[kb-fill] failed for X: definition stored but not retrievable` | the chunk was written but reads back as nothing — counted as a gap, so the next ingest retries it |
+| export still shows `Element N` after a fill | that segment landed in `kb.failed`, not `kb.filled` — check the ingest response body or the `[kb-fill]` server log |
 | `400 {"error":"Invalid JSON body"}` | `content-type: application/json` was sent with a body that is not JSON (drop the header to post raw text) |
 | `400 {"error":"JSON body must include a \"claim\" string"}` | JSON body without a non-empty `claim` / `raw` / `text` field |
 | `413 {"error":"Body too large"}` | ingest body above 20 MB — split the interchange |
@@ -433,13 +436,42 @@ SEG/EL block after the closing answer-separator tag. A 30 KB content cap
 stops degenerate looping generations from growing unbounded — such
 responses fail fast and cleanly instead of hanging.
 
-**Choosing a model / thinking mode (observed with a 27B-class reasoning
-model on vLLM):** with chain-of-thought enabled the definitions were
-accurate but slow (seconds to minutes per segment) and occasionally
-degenerated into loops; with thinking disabled (`AI_ENABLE_THINKING=0`)
-answers came back in seconds but element names were less reliable
-(hallucinations observed). Prefer thinking enabled for accuracy; if a
-fill fails, the gap is simply retried on the next ingest.
+**Choosing a model / thinking mode.** Measured against the whole sample
+claim with an **empty** KB, so every one of its 18 distinct segments was a
+gap:
+
+| Deployment | `AI_ENABLE_THINKING` | Result |
+| --- | --- | --- |
+| vLLM, `qwen3.8-flash-next-fp4-local` | `0` (off) | 18/18 segments filled in 80 s (~3 s each), every chunk validated, 142/142 fields labeled |
+| same endpoint | default (on) | no answer at all in 120 s — that stack streams the trace in `delta.reasoning`, never in `delta.content`, so the call has to be timed out |
+
+Chain-of-thought is worth enabling only where it actually completes: on one
+27B-class reasoning model it produced accurate definitions in
+seconds-to-minutes per segment and occasionally degenerated into loops.
+Start with `AI_ENABLE_THINKING=0` and raise `AI_TIMEOUT_MS` if you turn it
+back on. A failed fill is simply retried on the next ingest, and the failure
+now names the knob to turn — e.g. `AI endpoint timed out after 45000ms
+without an answer (it streamed 10527 reasoning characters and no content -
+set AI_ENABLE_THINKING=0 or raise AI_TIMEOUT_MS)`.
+
+**Check what it wrote.** A fill is a *claim* about the X12 standard, not a
+lookup in it: the response is validated for format (segment id matches, every
+requested position defined, description present) but nothing compares it to a
+canonical spec. Model and built-in definitions disagree in both directions —
+for `ISA01` the built-in KB says "Functional Identifier Code" where the model
+said "Authorization Information Qualifier", which is the canonical name.
+Spot-check the exported HTML after a fill; AI records carry
+`meta.source = 'ai'` in `data/vectorstore.json` and can be deleted by hand.
+
+**Stored is not the same as usable.** After the upsert, the fill re-retrieves
+the chunk it just wrote and counts the segment in `kb.failed` — not
+`kb.filled` — when it cannot be read back, so `kb.filled` really does mean
+"this will label the export". Retrieval tries the similarity search first and
+then falls back to the KB record keyed to that segment id: an AI chunk is
+usually far longer than a hand-written one (all the standard positions plus a
+sentence each) and cosine over L2-normalized hashing vectors favours short
+chunks, so without that fallback a segment could sit in the store and still
+export as `Element N`.
 
 **Never blocks ingestion:** an unset endpoint, a failed call, or an
 unvalidated response is logged and the claim is ingested as usual (unknown

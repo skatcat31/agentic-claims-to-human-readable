@@ -162,6 +162,14 @@ const KB_CONTENT_CAP = 30000;
 async function chatCompletion(cfg: AIConfig, prompt: string): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
+  // Some serving stacks (vLLM + a reasoning checkpoint) stream the chain of
+  // thought in delta.reasoning / delta.reasoning_content instead of
+  // delta.content, so a long thinking phase looks like an empty answer — and
+  // usually ends in a timeout rather than a clean end of stream. Both paths
+  // must say so and name the knob that fixes it, instead of surfacing a bare
+  // AbortError.
+  let content = '';
+  let reasoningChars = 0;
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
@@ -181,15 +189,14 @@ async function chatCompletion(cfg: AIConfig, prompt: string): Promise<string> {
     if ((res.headers.get('content-type') ?? '').includes('application/json')) {
       const j = (await res.json()) as { choices?: { message?: { content?: string } }[] };
       const first = j.choices && j.choices.length ? j.choices[0] : undefined;
-      const content = first && first.message ? first.message.content : undefined;
-      if (!content) throw new Error('AI response contained no message content');
-      return content;
+      const jsonContent = first && first.message ? first.message.content : undefined;
+      if (!jsonContent) throw new Error('AI response contained no message content');
+      return jsonContent;
     }
     const reader = res.body ? res.body.getReader() : null;
     if (!reader) throw new Error('AI endpoint returned an unreadable response body');
     const decoder = new TextDecoder();
     let buf = '';
-    let content = '';
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -202,16 +209,45 @@ async function chatCompletion(cfg: AIConfig, prompt: string): Promise<string> {
         const payload = t.slice(5).trim();
         if (payload === '[DONE]') continue;
         try {
-          const j = JSON.parse(payload) as { choices?: { delta?: { content?: string } }[] };
+          const j = JSON.parse(payload) as {
+            choices?: { delta?: { content?: string; reasoning?: string; reasoning_content?: string } }[];
+          };
           const delta = j.choices && j.choices.length ? j.choices[0].delta : undefined;
-          if (delta && typeof delta.content === 'string' && content.length < KB_CONTENT_CAP) content += delta.content;
+          if (!delta) continue;
+          if (typeof delta.content === 'string' && content.length < KB_CONTENT_CAP) content += delta.content;
+          else if (typeof delta.reasoning === 'string') reasoningChars += delta.reasoning.length;
+          else if (typeof delta.reasoning_content === 'string') reasoningChars += delta.reasoning_content.length;
         } catch {
           // Ignore incomplete or non-JSON SSE lines.
         }
       }
     }
-    if (!content) throw new Error('AI response contained no message content');
+    if (!content)
+      throw new Error(
+        'AI response contained no message content' +
+          (reasoningChars
+            ? ' (the model streamed ' + reasoningChars + ' reasoning characters and no answer - set AI_ENABLE_THINKING=0)'
+            : '')
+      );
     return content;
+  } catch (err) {
+    // A thinking model usually ends the request in an abort, not in an empty
+    // end-of-stream, so the AbortError has to carry the same diagnosis.
+    const cause = err && typeof err === 'object' ? (err as { cause?: { name?: string; message?: string } }).cause : undefined;
+    const text =
+      (err instanceof Error ? err.message + ' ' + err.name : String(err)) +
+      ' ' +
+      (cause ? (cause.name || '') + ' ' + (cause.message || '') : '');
+    if (/abort/i.test(text))
+      throw new Error(
+        'AI endpoint timed out after ' +
+          cfg.timeoutMs +
+          'ms without an answer' +
+          (reasoningChars
+            ? ' (it streamed ' + reasoningChars + ' reasoning characters and no content - set AI_ENABLE_THINKING=0 or raise AI_TIMEOUT_MS)'
+            : ' (no answer bytes were received - raise AI_TIMEOUT_MS)')
+      );
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -303,6 +339,12 @@ export async function ensureKbCoverage(
         text: chunk,
         meta: { name: spec.name, source: 'ai', filledAt: new Date().toISOString(), positions: gap.missing },
       });
+      // Stored is not the same as usable: if the chunk cannot be retrieved
+      // again, every element in the segment silently keeps its "Element N"
+      // fallback label at export time, so report the gap rather than a fill.
+      const back = retrieveSegmentSpec(store, gap.segId);
+      if (!back || back.spec.segId.toUpperCase() !== gap.segId.toUpperCase())
+        throw new Error('definition stored but not retrievable for ' + gap.segId);
       log('stored AI definition for ' + gap.segId + ' (positions ' + gap.missing.join(', ') + ')');
       filled.push({ segId: gap.segId, positions: gap.missing });
     } catch (err) {

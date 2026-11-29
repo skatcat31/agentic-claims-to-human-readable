@@ -338,11 +338,131 @@ async function main(): Promise<void> {
   assert.strictEqual(fillStore.count(), before, 'upsert replaces, does not add');
   assert.ok(fillStore.get('kb', 'kb', 'TRN', 0)!.text.includes('TRN06'), 'upserted text is in place');
 
+  // Regression (found against a live endpoint): the model returned SV1 with
+  // every code written "SV1.01" and a sentence of definition per position, so
+  // none of the SV1nn tokens the query leans on were in the chunk text and
+  // the long chunk was outranked by short ones — the segment kept its
+  // "Element N" labels even though the definition was stored. The keyed KB
+  // record must still be found, and score 1 proves the fallback served it.
+  const longChunkLines: string[] = [];
+  for (let i = 1; i <= 12; i++)
+    longChunkLines.push(
+      'EL ' +
+        String(i).padStart(2, '0') +
+        ' SV1.' +
+        String(i).padStart(2, '0') +
+        ' Product Service ID ' +
+        i +
+        ' :: ' +
+        'Additional coding guidance for this element. '.repeat(6)
+    );
+  const longChunk = 'SEG SV1 Professional Service\n' + longChunkLines.join('\n');
+  const longFile = path.join(os.tmpdir(), 'smoke-longchunk-' + Date.now() + '.json');
+  const longStore = new VectorStore(longFile);
+  await longStore.load();
+  for (const c of kbChunks())
+    if (c.segId !== 'SV1')
+      longStore.add({ claimId: 'kb', type: 'kb', segId: c.segId, segIndex: 0, text: c.text, meta: { name: c.name } });
+  longStore.upsert({
+    claimId: 'kb',
+    type: 'kb',
+    segId: 'SV1',
+    segIndex: 0,
+    text: longChunk,
+    meta: { name: 'Professional Service', source: 'ai' },
+  });
+  const sv1Query = 'SEG SV1 SV1 ' + Array.from({ length: 12 }, (_, i) => 'SV1' + String(i + 1).padStart(2, '0')).join(' ');
+  const surfaced = longStore.search(sv1Query, { limit: 5, type: 'kb' }).some((h) => h.segId === 'SV1');
+  assert.ok(!surfaced, 'test precondition: this chunk must be invisible to the top-5 search');
+  const viaKey = retrieveSegmentSpec(longStore, 'SV1');
+  assert.ok(viaKey && viaKey.spec.segId === 'SV1', 'the keyed KB record must still be retrieved');
+  assert.strictEqual(viaKey!.score, 1, 'score 1 proves the keyed fallback served it, not the search');
+  assert.ok(viaKey!.spec.elements[1] && viaKey!.spec.elements[2], 'positions parsed from the stored chunk');
+  const longParsed = parse837(trnText);
+  labelClaim(longStore, longParsed);
+  const sv1Seg = longParsed.segments.find((s) => s.id === 'SV1')!;
+  assert.ok(
+    sv1Seg.elements.every((e) => !/Element \d+$/.test(e.name ?? '')),
+    'SV1 must be labeled from the stored chunk, got ' + sv1Seg.elements.map((e) => e.name).join(' | ')
+  );
+  assert.ok(!retrieveSegmentSpec(longStore, 'ZZZ'), 'an unknown segment still resolves to nothing');
+
+  // A reasoning-only stream (vLLM + a thinking checkpoint puts the chain of
+  // thought in delta.reasoning, never in delta.content) must fail in a way
+  // that names the knob which fixes it.
+  const thinkServer = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { reasoning: 'Let me think about X12. '.repeat(40) } }] }) + '\n\n');
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  await new Promise<void>((resolve) => thinkServer.listen(0, '127.0.0.1', () => resolve()));
+  const thinkFile = path.join(os.tmpdir(), 'smoke-kb-fill4-' + Date.now() + '.json');
+  const thinkStore = new VectorStore(thinkFile);
+  await thinkStore.load();
+  for (const c of kbChunks())
+    thinkStore.add({ claimId: 'kb', type: 'kb', segId: c.segId, segIndex: 0, text: c.text, meta: { name: c.name } });
+  const r7 = await ensureKbCoverage(
+    thinkStore,
+    parsedTrn.segments,
+    { endpoint: 'http://127.0.0.1:' + (thinkServer.address() as { port: number }).port + '/v1/chat/completions', model: 'think', timeoutMs: 5000 },
+    quiet
+  );
+  assert.strictEqual(r7.filled.length, 0, 'a reasoning-only response fills nothing');
+  assert.strictEqual(r7.failed.length, 1, 'a reasoning-only response is reported as a failure');
+  assert.ok(/AI_ENABLE_THINKING=0/.test(r7.failed[0].error), 'the failure names the knob: ' + r7.failed[0].error);
+  assert.ok(!retrieveSegmentSpec(thinkStore, 'TRN'), 'a reasoning-only response must not add KB records');
+  thinkServer.close();
+
+  // A thinking model that is still thinking when the clock runs out aborts
+  // mid-stream rather than ending the stream empty: the failure must report
+  // the timeout and the knob, not a bare "This operation was aborted".
+  const slowServer = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const t = setInterval(() => {
+      if (res.destroyed) {
+        clearInterval(t);
+        return;
+      }
+      try {
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: 'Thinking about X12... ' } }] }) + '\n\n');
+      } catch {
+        clearInterval(t);
+      }
+    }, 50);
+  });
+  await new Promise<void>((resolve) => slowServer.listen(0, '127.0.0.1', () => resolve()));
+  const slowFile = path.join(os.tmpdir(), 'smoke-kb-fill5-' + Date.now() + '.json');
+  const slowStore = new VectorStore(slowFile);
+  await slowStore.load();
+  for (const c of kbChunks())
+    slowStore.add({ claimId: 'kb', type: 'kb', segId: c.segId, segIndex: 0, text: c.text, meta: { name: c.name } });
+  const r8 = await ensureKbCoverage(
+    slowStore,
+    parsedTrn.segments,
+    { endpoint: 'http://127.0.0.1:' + (slowServer.address() as { port: number }).port + '/v1/chat/completions', model: 'slow', timeoutMs: 800 },
+    quiet
+  );
+  assert.strictEqual(r8.filled.length, 0, 'a request that never answers fills nothing');
+  assert.strictEqual(r8.failed.length, 1, 'a request that never answers is reported as a failure');
+  assert.ok(/timed out after 800ms/.test(r8.failed[0].error), 'the failure reports the timeout: ' + r8.failed[0].error);
+  assert.ok(/AI_ENABLE_THINKING=0/.test(r8.failed[0].error), 'and the knob that avoids it: ' + r8.failed[0].error);
+  assert.ok(!retrieveSegmentSpec(slowStore, 'TRN'), 'a timed-out request must not add KB records');
+  slowServer.close();
+
   aiServer.close();
   fs.rmSync(fillStoreFile, { force: true });
   fs.rmSync(gapStore2File, { force: true });
   fs.rmSync(gapStore3File, { force: true });
-  console.log('ok 9 - AI KB fill (gap detect, mock AI, validate, upsert, idempotent, fail-soft, disableThinking, content cap)');
+  fs.rmSync(longFile, { force: true });
+  fs.rmSync(thinkFile, { force: true });
+  fs.rmSync(slowFile, { force: true });
+  console.log(
+    'ok 9 - AI KB fill (gap detect, mock AI, validate, upsert, idempotent, fail-soft, disableThinking, ' +
+      'content cap, keyed retrieval fallback, reasoning-only stream, thinking timeout)'
+  );
 
   // 10. Route table <-> OpenAPI spec: they must describe the same API
   const routes = createRouter().list();
